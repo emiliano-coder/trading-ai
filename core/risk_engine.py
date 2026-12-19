@@ -1,894 +1,779 @@
 """
-core/risk_engine.py
-─────────────────────────────────────────────────────────────────────
-Risk Engine — evalúa si una operación propuesta por el Decision Engine es ACEPTABLE desde el
-punto de vista del riesgo y calcula sus parámetros: Stop Loss, Take Profit, tamaño de posición,
-riesgo monetario y relación riesgo-beneficio.
+Pruebas automatizadas de core/risk_engine.py (15 casos pedidos + extras).
 
-Es un EVALUADOR/CALCULADOR independiente:
-  · NO ejecuta ni simula órdenes, NO se conecta a MT5/IBKR, NO toca el BUY/SELL/WAIT anterior,
-    `generar_senal`, `calcular_score`, Telegram ni la configuración de señales.
-  · `analyze_risk` no importa ningún otro módulo del proyecto: lee diccionarios.
+Ejecutar desde la raíz del repo (donde están core/, tests/ y app.py):
+    python tests/test_risk_engine.py        # runner propio: muestra cada resultado
+    pytest tests/test_risk_engine.py -q     # también con pytest, si lo tienes instalado
 
-─────────────────────────────────────────────────────────────────────
-QUÉ SE ENCONTRÓ AL INSPECCIONAR LOS CAMPOS REALES (y cómo condiciona el diseño)
-─────────────────────────────────────────────────────────────────────
-  · El resultado de `analyze_decision` NO incluye símbolo ni ningún nivel de precio. Aporta:
-    decision, direction, timestamp, as_of, valid_until, input_status y evidencias (el ID del setup
-    viaja dentro del ID de evidencia `setup:ltf:<setup_id>`).
-  · El resultado de `analyze_confluence` incluye `symbol` y, para FVG/OB, `zone{top,bottom,avail}`
-    (avail es un índice de vela, no un timestamp). `active_setups` NO trae el precio de invalidación.
-  · El precio de invalidación de un setup (`invalidation_price`) existe solo en el registro de
-    `detect_setups`; no viaja por la cadena Confluence → Decision.
-  Por eso el Risk Engine NO puede deducir SL/TP únicamente del resultado de decisión: recibe los
-  niveles por una interfaz explícita y con marcas de tiempo, `market_data["levels"]`, y NO inventa
-  ninguno. Si no hay un nivel válido, rechaza. (`construir_entradas_desde_pipeline` —al final, solo
-  para pruebas e interfaz— arma esa interfaz leyendo los campos reales de los demás módulos.)
-
-─────────────────────────────────────────────────────────────────────
-ENTRADAS DE `analyze_risk(decision_result, market_data, account_data, instrument_specs, config, as_of)`
-─────────────────────────────────────────────────────────────────────
-  decision_result  dict de `analyze_decision`
-  market_data      {"symbol", "entry_price", "timestamp",
-                    "levels": [{"kind": "setup"|"order_block"|"structure"|"liquidity",
-                                "role": "stop"|"target", "direction": "bullish"|"bearish",
-                                "price", "available_at", "source_id", "label"?}],
-                    "confluence": resultado de analyze_confluence (opcional),
-                    "proposed_stop_loss"?, "proposed_take_profit"?}
-  account_data     {"equity", "currency"?, "daily_pnl", "trades_today", "open_positions": [...],
-                    "day_start_equity"?}   (cada posición: symbol, direction, risk_amount, floating_pnl?)
-  instrument_specs {"symbol", "tick_size", "tick_value", "contract_size", "volume_min", "volume_max",
-                    "volume_step", "quote_currency"?, "volume_unit"?, "min_stop_distance_ticks"?}
-                   NINGÚN valor de contrato está escrito en el motor: si falta cualquiera de los
-                   indispensables, no se calcula un lote ficticio; se devuelve qué falta.
-
-─────────────────────────────────────────────────────────────────────
-FÓRMULAS
-─────────────────────────────────────────────────────────────────────
-    distancia_SL        = |entrada − SL|
-    pérdida_por_lote    = (distancia_SL / tick_size) × tick_value
-    presupuesto_riesgo  = mín( equity × riesgo_por_operación%,  equity × riesgo_máximo%,
-                               presupuesto diario restante,  presupuesto de exposición restante )
-    volumen_bruto       = presupuesto_riesgo / pérdida_por_lote
-    volumen             = volume_min + ⌊(volumen_bruto − volume_min) / volume_step⌋ × volume_step
-                          (SIEMPRE hacia abajo; nunca por encima del presupuesto; tope volume_max)
-    riesgo_real         = volumen × pérdida_por_lote
-    beneficio           = volumen × (|TP − entrada| / tick_size) × tick_value
-    R:R                 = |TP − entrada| / |entrada − SL|
-  TP (tp_mode): 'rr' = a la relación riesgo-beneficio objetivo · 'liquidity' / 'liquidity_or_rr' = en el nivel de
-  liquidez (EQH/EQL) más cercano que cumpla el R:R mínimo · 'targets' / 'targets_or_rr' = igual, pero admitiendo también
-  OBJETIVOS ESTRUCTURALES (swings confirmados y el `target_reference` del setup). Las variantes sin "_or_rr" rechazan
-  si no hay ningún objetivo válido; nunca se inventa un nivel.
-  SL: nivel de invalidación ∓ margen (sl_buffer_pct) redondeado AL TICK hacia fuera (más lejos de la
-  entrada). TP propuesto o de liquidez: redondeado al tick hacia la entrada (no sobreestima el beneficio).
-  TP calculado por R:R objetivo: redondeado al tick hacia fuera para que el R:R real sea ≥ el objetivo.
-
-─────────────────────────────────────────────────────────────────────
-SEGURIDAD
-─────────────────────────────────────────────────────────────────────
-  · WAIT → siempre REJECTED ("NO TRADE"). Solo se evalúan BUY/SELL válidos (`input_status == "ok"`).
-  · Nunca se aprueba un SL/TP del lado incorrecto, un R:R < mínimo, un equity inválido, datos
-    incompletos o inconsistentes, ni un riesgo superior al máximo configurado.
-  · Sin martingala: el tamaño solo depende de equity, % de riesgo, distancia y especificaciones; las
-    pérdidas previas SOLO pueden reducirlo o bloquear. Nunca se acepta añadir a una posición perdedora
-    de la misma dirección (o cuyo resultado no se pueda verificar).
-  · LÍMITES ABSOLUTOS: ninguna configuración puede superarlos (ver LIMITES_ABSOLUTOS) ni desactivar un
-    límite (None/0). Son un tope de seguridad de código, elegido de forma conservadora, no una
-    recomendación; un valor mayor exige editar este archivo a propósito.
-  · Los valores por defecto de RiskConfig son los sugeridos para pruebas (riesgo 0.5%, máximo 1%, pérdida diaria 2%,
-    R:R 2:1, 3 operaciones/día, 1 simultánea); NO están optimizados.
-
-─────────────────────────────────────────────────────────────────────
-LOOK-AHEAD
-─────────────────────────────────────────────────────────────────────
-  · Referencia temporal: `as_of` (o el timestamp del precio si es None). Se rechaza una decisión
-    posterior a la referencia o ya vencida (`valid_until`), y un precio posterior o más viejo que
-    `max_price_age_minutes`.
-  · Un nivel solo se usa si `available_at <= referencia`; los posteriores se IGNORAN.
-  · Función pura y determinista; no modifica sus entradas; no usa la hora del sistema.
+Los ejemplos numéricos están calculados A MANO (la aritmética está en los comentarios) y se comparan con
+constantes escritas aquí, no con la fórmula del motor. Los escenarios BUY/SELL/WAIT salen de la cadena real
+confluencia → decisión.
 """
-
-from __future__ import annotations
-
 import copy
+import importlib
+import json
 import math
-from dataclasses import asdict, dataclass, field, replace
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, getcontext
-from typing import Any, Dict, List, Optional, Tuple
+import os
+import random
+import subprocess
+import sys
+import traceback
+from functools import lru_cache
+from pathlib import Path
 
 import pandas as pd
 
-getcontext().prec = 40
-
-LIMITES_ABSOLUTOS = {
-    "risk_per_trade_pct": 2.0,        # % del equity por operación
-    "max_risk_per_trade_pct": 2.0,
-    "max_daily_loss_pct": 5.0,
-    "max_daily_trades": 10,
-    "max_open_positions": 5,
-    "max_total_risk_pct": 5.0,
-    "max_stop_distance_pct": 5.0,
-}
-PISO_RIESGO_BENEFICIO = 1.0           # el R:R mínimo configurable no puede ser inferior a 1:1
-KINDS_STOP = ("setup", "order_block", "structure")
-TP_MODES = ("rr", "liquidity", "liquidity_or_rr", "targets", "targets_or_rr")
-_ES = {"bullish": "alcista", "bearish": "bajista"}
-_DIR_DE = {"BUY": "bullish", "SELL": "bearish"}
-_ESPECS_REQUERIDAS = ("symbol", "tick_size", "tick_value", "contract_size", "volume_min", "volume_max", "volume_step")
-
-
-# ─────────────────────────────────────────────────────────────────────
-#  Configuración
-# ─────────────────────────────────────────────────────────────────────
-@dataclass
-class RiskConfig:
-    """Parámetros de riesgo. Los valores por defecto son los sugeridos para pruebas, NO optimizados."""
-    risk_per_trade_pct: float = 0.5          # % del equity que se quiere arriesgar por operación (objetivo)
-    max_risk_per_trade_pct: float = 1.0      # tope duro por operación (el riesgo real nunca lo supera)
-    max_daily_loss_pct: float = 2.0          # pérdida diaria máxima (% del equity al inicio del día)
-    max_daily_trades: int = 3                # operaciones máximas por día
-    min_risk_reward: float = 2.0             # R:R mínimo aceptado (2 = 2:1)
-    target_risk_reward: float = 2.0          # R:R con el que se calcula el TP en modo 'rr' (≥ min_risk_reward)
-    min_stop_distance_pct: float = 0.03      # distancia mínima del SL (% del precio de entrada)
-    max_stop_distance_pct: float = 2.5       # distancia máxima del SL (% del precio de entrada)
-    sl_buffer_pct: float = 0.02              # margen del SL más allá del nivel de invalidación (% del precio)
-    sl_source_priority: Tuple[str, ...] = ("setup", "order_block", "structure")
-    tp_mode: str = "rr"                      # 'rr' | 'liquidity' | 'liquidity_or_rr' | 'targets' | 'targets_or_rr'
-                                             # (targets = liquidez Y objetivos estructurales: swings, target_reference del setup)
-    max_open_positions: int = 1              # operaciones simultáneas permitidas (con 1, una posición abierta ya bloquea otra)
-    max_total_risk_pct: float = 3.0          # exposición: riesgo abierto + nuevo (% del equity)
-    max_notional_leverage: Optional[float] = None   # None = no se aplica; si se define, nocional/equity ≤ valor
-    allow_min_lot_above_target: bool = False  # True: permite el lote mínimo si su riesgo ≤ max_risk_per_trade_pct
-    max_price_age_minutes: float = 15.0      # antigüedad máxima del precio de entrada respecto a la referencia
-
-    def validar(self) -> "RiskConfig":
-        def num(nombre, lo, hi, incl_lo=False):
-            v = getattr(self, nombre)
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v > hi or (v <= lo if not incl_lo else v < lo):
-                raise ValueError(f"{nombre} debe ser un número {'>=' if incl_lo else '>'} {lo} y <= {hi}, no {v!r}")
-        A = LIMITES_ABSOLUTOS
-        num("risk_per_trade_pct", 0, A["risk_per_trade_pct"]); num("max_risk_per_trade_pct", 0, A["max_risk_per_trade_pct"])
-        num("max_daily_loss_pct", 0, A["max_daily_loss_pct"]); num("max_total_risk_pct", 0, A["max_total_risk_pct"])
-        num("max_stop_distance_pct", 0, A["max_stop_distance_pct"]); num("min_stop_distance_pct", 0, A["max_stop_distance_pct"])
-        num("sl_buffer_pct", 0, 1.0, incl_lo=True); num("max_price_age_minutes", 0, 10 ** 6)
-        num("min_risk_reward", PISO_RIESGO_BENEFICIO, 100, incl_lo=True); num("target_risk_reward", PISO_RIESGO_BENEFICIO, 100, incl_lo=True)
-        for n, tope in (("max_daily_trades", A["max_daily_trades"]), ("max_open_positions", A["max_open_positions"])):
-            v = getattr(self, n)
-            if isinstance(v, bool) or not isinstance(v, int) or not (1 <= v <= tope):
-                raise ValueError(f"{n} debe ser un entero entre 1 y {tope}, no {v!r}")
-        if self.risk_per_trade_pct > self.max_risk_per_trade_pct:
-            raise ValueError("risk_per_trade_pct no puede superar max_risk_per_trade_pct")
-        if self.target_risk_reward < self.min_risk_reward:
-            raise ValueError("target_risk_reward no puede ser inferior a min_risk_reward")
-        if self.min_stop_distance_pct >= self.max_stop_distance_pct:
-            raise ValueError("min_stop_distance_pct debe ser menor que max_stop_distance_pct")
-        if self.max_notional_leverage is not None:
-            num("max_notional_leverage", 0, 10 ** 4)
-        prio = tuple(self.sl_source_priority)
-        if not prio or any(p not in KINDS_STOP for p in prio) or len(set(prio)) != len(prio):
-            raise ValueError(f"sl_source_priority debe ser una selección sin repetir de {KINDS_STOP}")
-        self.sl_source_priority = prio
-        if self.tp_mode not in TP_MODES:
-            raise ValueError(f"tp_mode debe ser uno de {TP_MODES}")
-        for n in ("allow_min_lot_above_target",):
-            if not isinstance(getattr(self, n), bool):
-                raise ValueError(f"{n} debe ser bool")
-        return self
-
-
-def _resolver_config(config: Any) -> RiskConfig:
-    if config is None:
-        return RiskConfig().validar()
-    if isinstance(config, RiskConfig):
-        return replace(config).validar()
-    if isinstance(config, dict):
-        base = RiskConfig()
-        for k, v in config.items():
-            if not hasattr(base, k):
-                raise ValueError(f"config desconocida: {k}")
-            setattr(base, k, tuple(v) if k == "sl_source_priority" and isinstance(v, list) else v)
-        return base.validar()
-    raise ValueError("config debe ser None, RiskConfig o dict")
-
-
-# ─────────────────────────────────────────────────────────────────────
-#  Utilidades
-# ─────────────────────────────────────────────────────────────────────
-def _ok_num(x: Any) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
-
-
-def _ts(valor: Any) -> Optional[pd.Timestamp]:
-    if valor is None:
-        return None
-    try:
-        t = pd.Timestamp(valor)
-    except Exception:
-        return None
-    if pd.isna(t):
-        return None
-    if t.tzinfo is not None:
-        t = t.tz_convert("UTC").tz_localize(None)
-    return t
-
-
-def _d(x: Any) -> Decimal:
-    return Decimal(str(x))
-
-
-def _al_tick(precio: Any, tick: float, modo: str) -> float:
-    n = (precio if isinstance(precio, Decimal) else _d(precio)) / _d(tick)
-    n = n.to_integral_value(rounding=ROUND_FLOOR if modo == "floor" else ROUND_CEILING)
-    return float(n * _d(tick))
-
-
-def _simbolo(s: Any) -> str:
-    return "".join(ch for ch in str(s).upper() if ch.isalnum())
-
-
-def _dir_posicion(x: Any) -> Optional[str]:
-    t = str(x).strip().lower() if x is not None else ""
-    return "bullish" if t in ("bullish", "buy", "long") else "bearish" if t in ("bearish", "sell", "short") else None
-
-
-class _Rechazo(Exception):
-    """Cortocircuito interno: se rechaza con un motivo."""
-
-
-@dataclass
-class _Estado:
-    cfg: RiskConfig
-    missing: List[str] = field(default_factory=list)
-    warnings: List[str] = field(default_factory=list)
-    razones: List[str] = field(default_factory=list)
-    checks: List[dict] = field(default_factory=list)
-
-    def check(self, id_: str, ok: bool, detalle: str) -> bool:
-        self.checks.append({"id": id_, "passed": bool(ok), "detail": detalle})
-        if not ok:
-            self.razones.append(detalle)
-        return ok
-
-
-def _salida(cfg: RiskConfig, st: _Estado, aprobado: bool, **v) -> dict:
-    razon = v.pop("reason", None)
-    if aprobado:
-        razon = razon or "Operación aceptable: cumple todos los límites de riesgo."
-    else:
-        razon = razon or (st.razones[0] if st.razones else "Rechazada.")
-    base = {
-        "approved": bool(aprobado), "status": "APPROVED" if aprobado else "REJECTED", "reason": razon,
-        "rejection_reasons": [] if aprobado else list(dict.fromkeys(st.razones or [razon])),
-        "symbol": None, "direction": None, "side": None, "entry_price": None, "stop_loss": None, "take_profit": None,
-        "risk_amount": None, "risk_percentage": None, "reward_amount": None, "risk_reward_ratio": None,
-        "position_size": None, "position_size_unit": None, "maximum_allowed_loss": None,
-        "stop_loss_source": None, "take_profit_source": None, "loss_per_lot": None, "raw_volume": None,
-        "missing_data": list(dict.fromkeys(st.missing)), "warnings": list(dict.fromkeys(st.warnings)),
-        "checks": st.checks, "timestamp": None, "reference_time": None, "calculation_for_reference": None,
-        "config_used": asdict(cfg),
-    }
-    extra = {k: val for k, val in v.items() if k not in base}
-    base.update({k: val for k, val in v.items() if k in base})
-    if not aprobado:
-        # una operación rechazada NUNCA expone SL/TP/tamaño como si fueran utilizables: quedan solo como referencia
-        ref = {k: base[k] for k in ("stop_loss", "take_profit", "risk_amount", "risk_percentage", "reward_amount",
-                                    "risk_reward_ratio", "position_size", "stop_loss_source", "take_profit_source",
-                                    "loss_per_lot", "raw_volume") if base[k] is not None}
-        ref.update({k: val for k, val in extra.items() if val is not None})
-        base["calculation_for_reference"] = ref or None
-        for k in ("stop_loss", "take_profit", "risk_amount", "risk_percentage", "reward_amount", "risk_reward_ratio",
-                  "position_size", "position_size_unit", "stop_loss_source", "take_profit_source", "loss_per_lot", "raw_volume"):
-            base[k] = None
-    return base
-
-
-# ─────────────────────────────────────────────────────────────────────
-#  Motor principal
-# ─────────────────────────────────────────────────────────────────────
-def analyze_risk(decision_result: Any, market_data: Any, account_data: Any, instrument_specs: Any,
-                 config: Any = None, as_of: Any = None) -> dict:
-    """
-    Evalúa el riesgo de la operación propuesta por el Decision Engine y calcula SL, TP y tamaño.
-    Devuelve siempre un dict con `approved`, `status` ('APPROVED'/'REJECTED') y `reason` (ver docstring
-    del módulo). Una configuración inválida lanza ValueError; cualquier problema de datos devuelve
-    REJECTED sin inventar valores. No ejecuta nada.
-    """
-    cfg = _resolver_config(config)
-    st = _Estado(cfg=cfg)
-    ctx: Dict[str, Any] = {"symbol": None, "direction": None, "side": None, "entry_price": None, "timestamp": None, "reference_time": None}
-    try:
-        return _evaluar(decision_result, market_data, account_data, instrument_specs, cfg, as_of, st, ctx)
-    except _Rechazo as e:
-        return _salida(cfg, st, False, reason=str(e), **ctx)
-    except Exception as e:      # red de seguridad: ante algo inesperado se rechaza, jamás se aprueba
-        st.warnings.append(f"error inesperado al evaluar ({type(e).__name__})")
-        return _salida(cfg, st, False, reason=f"error inesperado al evaluar la operación ({type(e).__name__}): se rechaza por seguridad", **ctx)
-
-
-def _evaluar(decision_result, market_data, account_data, specs, cfg: RiskConfig, as_of, st: _Estado, ctx: dict) -> dict:
-    def rechazar(id_: str, texto: str):
-        st.check(id_, False, texto)
-        raise _Rechazo(texto)
-
-    # ── 0) forma de las entradas y decisión ──
-    if not isinstance(decision_result, dict):
-        rechazar("decision_format", "decision_result debe ser el dict que devuelve analyze_decision")
-    decision = decision_result.get("decision")
-    if decision == "WAIT":
-        rechazar("decision", "NO TRADE: la decisión es WAIT")
-    if decision not in ("BUY", "SELL"):
-        rechazar("decision", f"decisión inválida o ausente: {decision!r} (solo se evalúan BUY/SELL del Decision Engine)")
-    faltan = [f"decision_result.{k}" for k in ("direction", "timestamp", "valid_until", "input_status") if decision_result.get(k) is None]
-    if faltan:
-        st.missing += faltan
-        rechazar("decision_fields", "la decisión está incompleta: faltan " + ", ".join(faltan))
-    if decision_result["input_status"] != "ok":
-        rechazar("decision_status", f"la decisión no es válida (input_status={decision_result['input_status']!r})")
-    if decision_result["direction"] != _DIR_DE[decision]:
-        rechazar("decision_direction", f"decisión inconsistente: {decision} con dirección {decision_result['direction']!r}")
-    d_ts, d_valid = _ts(decision_result["timestamp"]), _ts(decision_result["valid_until"])
-    if d_ts is None or d_valid is None:
-        rechazar("decision_time", "timestamp o valid_until de la decisión no son fechas válidas")
-    direccion = decision_result["direction"]
-    ctx.update(direction=direccion, side=decision)
-    for nombre, v in (("market_data", market_data), ("account_data", account_data), ("instrument_specs", specs)):
-        if not isinstance(v, dict):
-            st.missing.append(nombre)
-            rechazar("input_format", f"{nombre} debe ser un dict, no {type(v).__name__}")
-
-    # ── 1) datos de mercado ──
-    simbolo = market_data.get("symbol")
-    if not isinstance(simbolo, str) or not simbolo.strip():
-        st.missing.append("market_data.symbol")
-        rechazar("market_symbol", "falta el símbolo (market_data.symbol)")
-    ctx["symbol"] = simbolo
-    entrada = market_data.get("entry_price")
-    if not _ok_num(entrada) or entrada <= 0:
-        st.missing.append("market_data.entry_price")
-        rechazar("entry_price", f"precio de entrada inválido o ausente: {entrada!r}")
-    ctx["entry_price"] = float(entrada)
-    m_ts = _ts(market_data.get("timestamp"))
-    if m_ts is None:
-        st.missing.append("market_data.timestamp")
-        rechazar("market_time", "falta la hora del precio de entrada (market_data.timestamp)")
-    try:
-        ref = _ts(as_of) if as_of is not None else m_ts
-    except Exception:
-        ref = None
-    if ref is None:
-        rechazar("as_of", f"as_of no es una fecha válida: {as_of!r}")
-    ctx.update(timestamp=ref, reference_time=ref)
-    if d_ts > ref:
-        rechazar("future_decision", "la decisión es posterior a la referencia temporal (as_of): información futura")
-    if ref > d_valid:
-        rechazar("decision_expired", f"la decisión ya no está vigente (valid_until {d_valid} < referencia {ref})")
-    if m_ts > ref:
-        rechazar("future_price", "el precio de entrada es posterior a la referencia temporal (as_of): información futura")
-    edad = (ref - m_ts).total_seconds() / 60.0
-    if edad > cfg.max_price_age_minutes:
-        rechazar("stale_price", f"el precio de entrada tiene {edad:.1f} min > máximo {cfg.max_price_age_minutes:g} min")
-    st.check("time", True, f"decisión vigente, precio de {edad:.1f} min de antigüedad")
-
-    # ── 2) especificaciones del instrumento (sin valores por defecto: si faltan, no se calcula nada) ──
-    for k in _ESPECS_REQUERIDAS:
-        v = specs.get(k)
-        if k == "symbol":
-            if not isinstance(v, str) or not v.strip():
-                st.missing.append("instrument_specs.symbol")
-        elif not _ok_num(v) or v <= 0:
-            st.missing.append(f"instrument_specs.{k}")
-    if any(m.startswith("instrument_specs.") for m in st.missing):
-        rechazar("instrument_specs", "faltan o son inválidas las especificaciones del instrumento: "
-                 + ", ".join(m for m in st.missing if m.startswith("instrument_specs.")) + " — no se calcula un tamaño de posición ficticio")
-    if _simbolo(specs["symbol"]) != _simbolo(simbolo):
-        rechazar("symbol_match", f"el símbolo de las especificaciones ({specs['symbol']}) no coincide con el de la operación ({simbolo})")
-    tick, tick_val, contrato = specs["tick_size"], specs["tick_value"], specs["contract_size"]
-    vmin, vmax, vstep = specs["volume_min"], specs["volume_max"], specs["volume_step"]
-    if vmax < vmin:
-        rechazar("specs_consistency", "volume_max es menor que volume_min: especificaciones inconsistentes")
-    moneda_cuenta = account_data.get("currency")
-    quote = specs.get("quote_currency")
-    if isinstance(quote, str) and isinstance(moneda_cuenta, str):
-        if quote.strip().upper() == moneda_cuenta.strip().upper():
-            esperado = _d(tick) * _d(contrato)
-            if abs(_d(tick_val) - esperado) > esperado * Decimal("1e-6"):
-                rechazar("specs_consistency", f"especificaciones inconsistentes: con moneda de cotización = moneda de la cuenta, "
-                         f"tick_value ({tick_val}) debería ser tick_size×contract_size ({float(esperado)})")
-        else:
-            st.warnings.append("la moneda de cotización difiere de la de la cuenta: tick_value no se pudo contrastar con tick_size×contract_size")
-    else:
-        st.warnings.append("no se informó quote_currency o currency: tick_value no se pudo contrastar con tick_size×contract_size")
-    conf_in = market_data.get("confluence")
-    if isinstance(conf_in, dict):
-        if conf_in.get("symbol") is not None and _simbolo(conf_in["symbol"]) != _simbolo(simbolo):
-            rechazar("symbol_match", f"el símbolo de la confluencia ({conf_in['symbol']}) no coincide con el de la operación ({simbolo})")
-
-    # ── 3) cuenta ──
-    equity = account_data.get("equity")
-    if not _ok_num(equity) or equity <= 0:
-        st.missing.append("account_data.equity")
-        rechazar("equity", f"capital (equity) inválido o ausente: {equity!r}")
-    for k in ("daily_pnl", "trades_today", "open_positions"):
-        if account_data.get(k) is None:
-            st.missing.append(f"account_data.{k}")
-    if any(m.startswith("account_data.") for m in st.missing):
-        rechazar("account_data", "faltan datos de la cuenta indispensables para verificar los límites: "
-                 + ", ".join(m for m in st.missing if m.startswith("account_data.")))
-    pnl, trades, abiertas = account_data["daily_pnl"], account_data["trades_today"], account_data["open_positions"]
-    if not _ok_num(pnl):
-        rechazar("daily_pnl", f"daily_pnl inválido: {pnl!r}")
-    if isinstance(trades, bool) or not isinstance(trades, int) or trades < 0:
-        rechazar("trades_today", f"trades_today inválido: {trades!r}")
-    if not isinstance(abiertas, list):
-        rechazar("open_positions", "open_positions debe ser una lista")
-    equity = float(equity)
-    base_dia = account_data.get("day_start_equity", equity)
-    if not _ok_num(base_dia) or base_dia <= 0:
-        rechazar("day_start_equity", f"day_start_equity inválido: {base_dia!r}")
-
-    # ── 4) límites de actividad y de pérdida ──
-    if trades >= cfg.max_daily_trades:
-        rechazar("daily_trades", f"límite de operaciones diarias alcanzado ({trades} ≥ {cfg.max_daily_trades})")
-    if len(abiertas) >= cfg.max_open_positions:
-        rechazar("open_positions_limit", f"límite de operaciones simultáneas alcanzado ({len(abiertas)} ≥ {cfg.max_open_positions})")
-    perdida_hoy = max(0.0, -float(pnl))
-    tope_dia = cfg.max_daily_loss_pct / 100.0 * float(base_dia)
-    if perdida_hoy >= tope_dia:
-        rechazar("daily_loss", f"pérdida diaria máxima alcanzada ({perdida_hoy:.2f} ≥ {tope_dia:.2f})")
-    restante_dia = tope_dia - perdida_hoy
-    riesgo_abierto = 0.0
-    for i, p in enumerate(abiertas):
-        if not isinstance(p, dict):
-            rechazar("open_positions", f"open_positions[{i}] no es un dict")
-        r = p.get("risk_amount")
-        if not _ok_num(r) or r < 0:
-            st.missing.append(f"account_data.open_positions[{i}].risk_amount")
-        else:
-            riesgo_abierto += float(r)
-        dir_p = _dir_posicion(p.get("direction")) if _simbolo(p.get("symbol", "")) == _simbolo(simbolo) else None
-        if _simbolo(p.get("symbol", "")) == _simbolo(simbolo) and dir_p is None:
-            st.missing.append(f"account_data.open_positions[{i}].direction")
-            rechazar("open_positions", f"la posición abierta #{i} del mismo símbolo no tiene una dirección reconocible: no se puede verificar que no se promedie")
-        if dir_p == direccion:
-            fl = p.get("floating_pnl")
-            if not _ok_num(fl):
-                st.missing.append(f"account_data.open_positions[{i}].floating_pnl")
-                rechazar("no_averaging", "hay una posición abierta en la misma dirección y no se puede verificar si va perdiendo (falta floating_pnl): no se añade")
-            if fl < 0:
-                rechazar("no_averaging", "no se aumentan posiciones perdedoras: ya hay una posición abierta en la misma dirección con pérdida flotante")
-            st.warnings.append("ya hay una posición abierta ganadora en la misma dirección: se estaría aumentando la exposición")
-    if any("open_positions[" in m for m in st.missing):
-        rechazar("open_positions", "faltan datos de las posiciones abiertas para calcular la exposición: "
-                 + ", ".join(m for m in st.missing if "open_positions[" in m))
-    tope_total = cfg.max_total_risk_pct / 100.0 * equity
-    restante_total = tope_total - riesgo_abierto
-    if restante_total <= 0:
-        rechazar("total_exposure", f"exposición máxima alcanzada (riesgo abierto {riesgo_abierto:.2f} ≥ {tope_total:.2f})")
-    tope_op = cfg.max_risk_per_trade_pct / 100.0 * equity
-    objetivo = cfg.risk_per_trade_pct / 100.0 * equity
-    presupuesto = min(objetivo, tope_op, restante_dia, restante_total)
-    maximo_perdida = min(tope_op, restante_dia, restante_total)
-    ctx_extra = {"maximum_allowed_loss": round(maximo_perdida, 8)}
-    ctx.update(ctx_extra)
-    if presupuesto < objetivo - 1e-12:
-        motivo = "pérdida diaria restante" if presupuesto == restante_dia else "exposición total restante"
-        st.warnings.append(f"el riesgo se redujo a {presupuesto:.2f} (de {objetivo:.2f}) por el límite de {motivo}")
-    st.check("limits", True, f"límites de actividad/pérdida OK; presupuesto de riesgo {presupuesto:.2f}")
-
-    # ── 5) Stop Loss ──
-    niveles = _niveles_validos(market_data, conf_in, ref, direccion, st)
-    sl, sl_fuente = _calcular_sl(market_data, niveles, ctx["entry_price"], decision, direccion, cfg, tick, specs, st, rechazar,
-                                 setup_id=_setup_de(decision_result))
-    ctx["stop_loss"] = sl
-    ctx["stop_loss_source"] = sl_fuente
-    dist = abs(_d(ctx["entry_price"]) - _d(sl))
-
-    # ── 6) Take Profit ──
-    tp, tp_fuente = _calcular_tp(market_data, niveles, ctx["entry_price"], sl, decision, cfg, tick, st, rechazar)
-    ctx["take_profit"] = tp
-    ctx["take_profit_source"] = tp_fuente
-    rr = abs(_d(tp) - _d(ctx["entry_price"])) / dist
-    ctx["risk_reward_ratio"] = float(round(rr, 8))
-    if not st.check("risk_reward", rr >= _d(cfg.min_risk_reward) - Decimal("1e-12"),
-                    f"relación riesgo-beneficio {float(rr):.4f} {'≥' if rr >= _d(cfg.min_risk_reward) else '<'} mínima {cfg.min_risk_reward:g}"):
-        raise _Rechazo(f"relación riesgo-beneficio insuficiente: {float(rr):.4f} < mínima {cfg.min_risk_reward:g}")
-
-    # ── 7) tamaño de posición (con las especificaciones reales) ──
-    perdida_lote = dist / _d(tick) * _d(tick_val)
-    ctx["loss_per_lot"] = float(perdida_lote)
-    bruto = _d(round(presupuesto, 10)) / perdida_lote
-    ctx["raw_volume"] = float(bruto)
-    vmin_d, vstep_d, vmax_d = _d(vmin), _d(vstep), _d(vmax)
-    if bruto >= vmin_d:
-        n = ((bruto - vmin_d) / vstep_d).to_integral_value(rounding=ROUND_FLOOR)
-        vol = vmin_d + n * vstep_d
-        n_max = ((vmax_d - vmin_d) / vstep_d).to_integral_value(rounding=ROUND_FLOOR)
-        vol_max_red = vmin_d + n_max * vstep_d
-        if vol > vol_max_red:
-            vol = vol_max_red
-            st.warnings.append(f"el volumen se limitó al máximo permitido ({float(vol_max_red):g}); el riesgo es menor que el objetivo")
-    else:
-        riesgo_min_lote = vmin_d * perdida_lote
-        if cfg.allow_min_lot_above_target and float(riesgo_min_lote) <= maximo_perdida + 1e-9:
-            vol = vmin_d
-            st.warnings.append(f"se usa el lote mínimo ({vmin:g}): su riesgo ({float(riesgo_min_lote):.2f}) supera el objetivo ({presupuesto:.2f}) pero respeta el máximo")
-        else:
-            ctx["calc_min_lot_risk"] = float(riesgo_min_lote)
-            rechazar("min_lot", f"el lote mínimo del instrumento ({vmin:g}) arriesgaría {float(riesgo_min_lote):.2f} > presupuesto de riesgo {presupuesto:.2f}: "
-                     "no se redondea hacia arriba")
-    riesgo_real = vol * perdida_lote
-    beneficio = vol * (abs(_d(tp) - _d(ctx["entry_price"])) / _d(tick)) * _d(tick_val)
-    if float(riesgo_real) > maximo_perdida + 1e-9 or float(riesgo_real) > tope_op + 1e-9:
-        rechazar("risk_cap", f"el riesgo calculado ({float(riesgo_real):.2f}) superaría el máximo permitido ({maximo_perdida:.2f})")
-    if cfg.max_notional_leverage is not None:
-        _verificar_apalancamiento(cfg, vol, contrato, ctx["entry_price"], specs, account_data, abiertas, equity, st, rechazar)
-    st.check("sizing", True, f"volumen {float(vol):g} {specs.get('volume_unit', 'lots')}, riesgo {float(riesgo_real):.2f} ({float(riesgo_real) / equity * 100:.3f}% del equity)")
-
-    return _salida(cfg, st, True, symbol=simbolo, direction=direccion, side=decision, entry_price=ctx["entry_price"],
-                   stop_loss=sl, take_profit=tp, risk_amount=float(round(riesgo_real, 8)),
-                   risk_percentage=float(round(riesgo_real / _d(equity) * 100, 8)), reward_amount=float(round(beneficio, 8)),
-                   risk_reward_ratio=ctx["risk_reward_ratio"], position_size=float(vol),
-                   position_size_unit=specs.get("volume_unit") if isinstance(specs.get("volume_unit"), str) else "lots",
-                   maximum_allowed_loss=ctx["maximum_allowed_loss"], stop_loss_source=sl_fuente, take_profit_source=tp_fuente,
-                   loss_per_lot=float(perdida_lote), raw_volume=float(bruto), timestamp=ref, reference_time=ref)
-
-
-# ── niveles: solo con available_at <= referencia ──
-def _niveles_validos(market_data: dict, conf: Any, ref: pd.Timestamp, direccion: str, st: _Estado) -> List[dict]:
-    out: List[dict] = []
-    for i, n in enumerate(market_data.get("levels") or []):
-        if not isinstance(n, dict) or n.get("kind") not in KINDS_STOP + ("liquidity",) or n.get("role") not in ("stop", "target") \
-                or n.get("direction") not in _ES or not _ok_num(n.get("price")) or n["price"] <= 0:
-            st.warnings.append(f"nivel #{i} ignorado: formato inválido")
-            continue
-        disp = _ts(n.get("available_at"))
-        if disp is None:
-            st.warnings.append(f"nivel #{i} ({n.get('source_id')}) ignorado: no tiene available_at válido")
-            continue
-        if disp > ref:
-            st.warnings.append(f"nivel #{i} ({n.get('source_id')}) ignorado: se conoció después de la referencia temporal")
-            continue
-        if n["direction"] != direccion:
-            continue
-        out.append({"kind": n["kind"], "role": n["role"], "price": float(n["price"]), "available_at": disp,
-                    "source_id": str(n.get("source_id") or ""), "label": n.get("label")})
-    if isinstance(conf, dict):      # zonas de Order Block de la confluencia (campos reales: all_evidence[].zone)
-        c_ts = _ts(conf.get("timestamp"))
-        if c_ts is None or c_ts > ref:
-            st.warnings.append("la confluencia adjunta es posterior a la referencia temporal o no tiene timestamp: se ignora")
-        else:
-            for e in conf.get("all_evidence") or []:
-                if isinstance(e, dict) and e.get("counted") and e.get("category") == "order_block" and e.get("timeframe") == "ltf" \
-                        and e.get("direction") == direccion and isinstance(e.get("zone"), dict):
-                    z = e["zone"]
-                    precio = z.get("bottom") if direccion == "bullish" else z.get("top")
-                    if _ok_num(precio) and precio > 0:
-                        out.append({"kind": "order_block", "role": "stop", "price": float(precio), "available_at": c_ts,
-                                    "source_id": str(e.get("id")), "label": e.get("label")})
-    return out
-
-
-def _setup_de(decision_result: dict) -> Optional[str]:
-    for e in decision_result.get("supporting_evidence") or []:
-        if isinstance(e, dict) and e.get("category") == "setup" and isinstance(e.get("id"), str):
-            return e["id"].split(":", 2)[-1]
-    return None
-
-
-def _calcular_sl(market_data, niveles, entrada, decision, direccion, cfg, tick, specs, st, rechazar, setup_id=None) -> Tuple[float, str]:
-    compra = decision == "BUY"
-    e = _d(entrada)
-    sentido = -1 if compra else 1
-
-    def valida(sl: float, etiqueta: str) -> Optional[str]:
-        lado_ok = (sl < entrada) if compra else (sl > entrada)
-        if not lado_ok:
-            return f"{etiqueta}: el Stop Loss {sl:g} está del lado incorrecto de la entrada {entrada:g} para un {decision}"
-        d_pct = float(abs(e - _d(sl)) / e * 100)
-        if d_pct < cfg.min_stop_distance_pct:
-            return f"{etiqueta}: distancia del SL {d_pct:.3f}% < mínima {cfg.min_stop_distance_pct:g}%"
-        if d_pct > cfg.max_stop_distance_pct:
-            return f"{etiqueta}: distancia del SL {d_pct:.3f}% > máxima {cfg.max_stop_distance_pct:g}%"
-        mt = specs.get("min_stop_distance_ticks")
-        if _ok_num(mt) and float(abs(e - _d(sl)) / _d(tick)) < mt:
-            return f"{etiqueta}: el SL está a menos de {mt:g} ticks (mínimo del broker)"
-        return None
-
-    prop = market_data.get("proposed_stop_loss")
-    if prop is not None:
-        if not _ok_num(prop) or prop <= 0:
-            rechazar("proposed_sl", f"Stop Loss propuesto inválido: {prop!r}")
-        sl = _al_tick(float(prop), tick, "floor" if compra else "ceil")
-        if sl != float(prop):
-            st.warnings.append(f"el Stop Loss propuesto se redondeó al tick hacia fuera: {prop:g} → {sl:g}")
-        problema = valida(sl, "Stop Loss propuesto")
-        if problema:
-            rechazar("stop_loss", problema.split(": ", 1)[1])
-        st.check("stop_loss", True, f"Stop Loss propuesto {sl:g}")
-        return sl, "propuesto"
-
-    notas: List[str] = []
-    for kind in cfg.sl_source_priority:
-        cand = [n for n in niveles if n["role"] == "stop" and n["kind"] == kind]
-        # preferencia: el nivel del setup que respalda la decisión; luego el más cercano a la entrada del lado correcto
-        cand.sort(key=lambda n: (0 if (setup_id and n["source_id"] == setup_id) else 1, abs(n["price"] - entrada), n["source_id"]))
-        for n in cand:
-            nivel = n["price"]
-            if (nivel >= entrada) if compra else (nivel <= entrada):
-                notas.append(f"{kind} {n['source_id']}: el nivel de invalidación {nivel:g} está del lado incorrecto de la entrada")
-                continue
-            margen = e * _d(cfg.sl_buffer_pct) / Decimal(100)
-            bruto = float(_d(nivel) + sentido * margen)
-            sl = _al_tick(bruto, tick, "floor" if compra else "ceil")
-            problema = valida(sl, f"{kind} {n['source_id']}")
-            if problema:
-                notas.append(problema)
-                continue
-            for nota in notas:      # transparencia: se avisa de los niveles de mayor prioridad que se descartaron y por qué
-                st.warnings.append(f"nivel descartado → {nota}")
-            st.check("stop_loss", True, f"Stop Loss {sl:g} desde {kind} '{n['source_id']}' (nivel {nivel:g}, margen {cfg.sl_buffer_pct:g}%)")
-            return sl, f"{kind}:{n['source_id']}"
-    for nota in notas:
-        st.warnings.append(nota)
-    detalle = ("; ".join(notas) if notas else "no hay ningún nivel de invalidación disponible (setup / order block / estructura)")
-    if not notas:
-        st.missing.append("market_data.levels (nivel de invalidación para el Stop Loss)")
-    rechazar("stop_loss", "no se puede colocar un Stop Loss válido: " + detalle + ". No se inventan niveles.")
-    raise AssertionError("inalcanzable")
-
-
-def _calcular_tp(market_data, niveles, entrada, sl, decision, cfg, tick, st, rechazar) -> Tuple[float, str]:
-    compra = decision == "BUY"
-    e, s = _d(entrada), _d(sl)
-    dist = abs(e - s)
-    redondeo = "floor" if compra else "ceil"          # hacia la entrada: nunca sobreestima el beneficio de un nivel externo
-    etiqueta = {"liquidity": "liquidez", "structure": "estructura"}
-
-    def lado_ok(tp):
-        return tp > entrada if compra else tp < entrada
-
-    prop = market_data.get("proposed_take_profit")
-    if prop is not None:
-        if not _ok_num(prop) or prop <= 0:
-            rechazar("proposed_tp", f"Take Profit propuesto inválido: {prop!r}")
-        if not lado_ok(float(prop)):
-            rechazar("take_profit", f"el Take Profit propuesto {prop:g} está del lado incorrecto de la entrada {entrada:g} para un {decision}")
-        tp = _al_tick(float(prop), tick, redondeo)
-        if tp == entrada:
-            rechazar("take_profit", "el Take Profit propuesto coincide con la entrada tras el redondeo al tick")
-        st.check("take_profit", True, f"Take Profit propuesto {tp:g}")
-        return tp, "propuesto"
-
-    usa_estructura = cfg.tp_mode in ("targets", "targets_or_rr")
-    usa_externos = cfg.tp_mode != "rr"
-    exige = cfg.tp_mode in ("liquidity", "targets")
-    tipos = ("liquidity", "structure") if usa_estructura else ("liquidity",)
-    nombre_obj = "objetivo (liquidez/estructura)" if usa_estructura else "objetivo de liquidez"
-    externos = sorted((n for n in niveles if n["role"] == "target" and n["kind"] in tipos), key=lambda n: (abs(n["price"] - entrada), n["source_id"]))
-    validos, descartados = [], []
-    for n in externos:
-        if not lado_ok(n["price"]):
-            descartados.append(f"{etiqueta[n['kind']]} {n['source_id']} ({n['price']:g}) del lado incorrecto de la entrada")
-            continue
-        validos.append(n)
-    if usa_externos:
-        for n in validos:
-            tp = _al_tick(n["price"], tick, redondeo)
-            rr = abs(_d(tp) - e) / dist
-            if rr >= _d(cfg.min_risk_reward):
-                for d_ in descartados:
-                    st.warnings.append(f"objetivo descartado → {d_}")
-                st.check("take_profit", True, f"Take Profit {tp:g} en {etiqueta[n['kind']]} '{n['source_id']}' (R:R {float(rr):.2f})")
-                return tp, f"{n['kind']}:{n['source_id']}"
-            descartados.append(f"{etiqueta[n['kind']]} {n['source_id']} ({n['price']:g}) da R:R {float(rr):.2f} < mínimo {cfg.min_risk_reward:g}")
-        for d_ in descartados:
-            st.warnings.append(d_)
-        if exige:
-            rechazar("take_profit", f"no hay un {nombre_obj} válido con R:R suficiente (modo '{cfg.tp_mode}'). No se inventan niveles. "
-                     + ("; ".join(descartados) if descartados else "No hay niveles disponibles."))
-        st.warnings.append(f"no hay {nombre_obj} válido: se usa el Take Profit por relación riesgo-beneficio")
-    # TP calculado por el motor a partir del R:R objetivo: se redondea al tick que GARANTIZA R:R >= objetivo (hacia fuera),
-    # porque con el redondeo hacia la entrada un precio de entrada fuera de la rejilla de ticks dejaba el R:R en 1.9999…
-    # (incumpliendo el propio mínimo). El beneficio se calcula luego con este TP real, así que no se sobreestima.
-    bruto = e + (1 if compra else -1) * _d(cfg.target_risk_reward) * dist
-    tp = _al_tick(bruto, tick, "ceil" if compra else "floor")
-    for n in validos:
-        if (n["price"] < tp) if compra else (n["price"] > tp):
-            st.warnings.append(f"hay {etiqueta[n['kind']]} en {n['price']:g} ({n['source_id']}) antes del Take Profit {tp:g}: el precio podría reaccionar allí")
-            break
-    st.check("take_profit", True, f"Take Profit {tp:g} por R:R objetivo {cfg.target_risk_reward:g}")
-    return tp, f"rr:{cfg.target_risk_reward:g}"
-
-
-def _verificar_apalancamiento(cfg, vol, contrato, entrada, specs, account_data, abiertas, equity, st, rechazar) -> None:
-    quote, cur = specs.get("quote_currency"), account_data.get("currency")
-    if not (isinstance(quote, str) and isinstance(cur, str) and quote.strip().upper() == cur.strip().upper()):
-        st.missing.append("quote_currency == currency (necesario para el apalancamiento nocional)")
-        rechazar("leverage", "max_notional_leverage requiere quote_currency igual a la moneda de la cuenta para calcular el nocional")
-    nocional = float(vol * _d(contrato) * _d(entrada))
-    abierto = 0.0
-    for i, p in enumerate(abiertas):
-        v = p.get("notional")
-        if not _ok_num(v) or v < 0:
-            st.missing.append(f"account_data.open_positions[{i}].notional")
-            rechazar("leverage", f"max_notional_leverage requiere el nocional de la posición abierta #{i}")
-        abierto += float(v)
-    apal = (abierto + nocional) / equity
-    if apal > cfg.max_notional_leverage:
-        rechazar("leverage", f"el apalancamiento nocional {apal:.2f}× superaría el máximo {cfg.max_notional_leverage:g}×")
-    st.check("leverage", True, f"apalancamiento nocional {apal:.2f}× ≤ {cfg.max_notional_leverage:g}×")
-
-
-# ─────────────────────────────────────────────────────────────────────
-#  Utilidades para PRUEBAS e INTERFAZ (analyze_risk NO las usa)
-#  Leen los campos reales de los demás módulos para armar la interfaz de entrada. Importan de forma
-#  diferida, de modo que `analyze_risk` sigue sin depender de ningún otro módulo del proyecto.
-# ─────────────────────────────────────────────────────────────────────
-ESPECIFICACIONES_DE_EJEMPLO = {
-    # EJEMPLOS DE PRUEBA: NO son las especificaciones de tu broker. Cada broker define las suyas; el motor
-    # nunca las supone. Los dos primeros muestran que el MISMO instrumento puede tener contratos distintos.
-    "XAUUSD · contrato 100 oz (ejemplo A)": {"symbol": "XAUUSD", "tick_size": 0.01, "tick_value": 1.0, "contract_size": 100.0,
-                                             "volume_min": 0.01, "volume_max": 100.0, "volume_step": 0.01, "quote_currency": "USD", "volume_unit": "lots"},
-    "XAUUSD · contrato 10 oz (ejemplo B)": {"symbol": "XAUUSD", "tick_size": 0.01, "tick_value": 0.1, "contract_size": 10.0,
-                                            "volume_min": 0.01, "volume_max": 500.0, "volume_step": 0.01, "quote_currency": "USD", "volume_unit": "lots"},
-    "EURUSD · lote de 100 000 (ejemplo)": {"symbol": "EURUSD", "tick_size": 0.00001, "tick_value": 1.0, "contract_size": 100000.0,
-                                           "volume_min": 0.01, "volume_max": 100.0, "volume_step": 0.01, "quote_currency": "USD", "volume_unit": "lots"},
-}
-
-
-def cuenta_de_ejemplo(equity: float = 20000.0) -> dict:
-    return {"equity": float(equity), "currency": "USD", "daily_pnl": 0.0, "trades_today": 0, "open_positions": []}
-
-
-def escalar_frames(frames: dict, factor: float) -> dict:
-    """Multiplica los precios OHLC (los motores de confluencia son invariantes a la escala): sirve para que
-    los escenarios sintéticos tengan un orden de magnitud realista (XAUUSD ~2 300, EURUSD ~1.08)."""
-    return {k: (v * float(factor) if v is not None else None) for k, v in frames.items()}
-
-
-def construir_entradas_desde_pipeline(frames: dict, symbol: str, conf_config: Any = None, decision_config: Any = None,
-                                      as_of: Any = None) -> dict:
-    """Corre confluencia → decisión y arma `market_data` con niveles tomados de los campos REALES:
-       · setups:  registro de detect_setups → `invalidation_price`, `created_at`, estado `state_as_of`
-       · swings:  columnas swing_high/swing_low de Market Structure (confirmados `swing_order` velas después)
-       · liquidez: pools EQH/EQL de Liquidity aún no operados (objetivos)
-    Todo con información disponible en la vela evaluada (as_of o la última)."""
-    import numpy as np
-    from core.confluence_engine import _evaluar, _preparar, _resolver_config as _cfg_conf
-    from core.decision_engine import analyze_decision
-    from core.market_structure import analyze_market_structure
-    from core.multi_timeframe import _asegurar_datetimeindex
-    from core.setup_engine import ACTIVOS, state_as_of
-
-    cfg = _cfg_conf(conf_config)
-    prep = _preparar(None, symbol, cfg, frames)
-    ltf = prep.tf["ltf"]
-    if ltf.n == 0:
-        raise ValueError("no hay velas LTF utilizables")
-    t = ltf.n - 1
-    if as_of is not None:
-        ref = pd.Timestamp(as_of)
-        if ref.tzinfo is not None:
-            ref = ref.tz_convert("UTC").tz_localize(None)
-        t = int(np.searchsorted(ltf.avail, np.datetime64(ref, "ns"), side="right") - 1)
-        if t < 0:
-            raise ValueError("as_of es anterior a la primera vela")
-    conf = _evaluar(prep, t)
-    ts = pd.Timestamp(ltf.avail[t])
-    decision = analyze_decision(conf, decision_config, as_of=ts)
-
-    dfl = _asegurar_datetimeindex(frames["ltf"])
-    hi, lo = dfl["high"].to_numpy(dtype=float), dfl["low"].to_numpy(dtype=float)
-    orden = cfg.swing_order
-    niveles: List[dict] = []
-    ms_df, _ = analyze_market_structure(dfl, swing_order=orden, break_using="close")
-    for pos in np.flatnonzero(ms_df["swing_low"].to_numpy(dtype=bool)):
-        if pos + orden <= t:      # un swing solo existe `swing_order` velas después de formarse
-            sid, disp = f"swing_low:{int(pos)}", pd.Timestamp(ltf.avail[pos + orden])
-            niveles.append({"kind": "structure", "role": "stop", "direction": "bullish", "price": float(lo[pos]), "available_at": disp, "source_id": sid})
-            niveles.append({"kind": "structure", "role": "target", "direction": "bearish", "price": float(lo[pos]), "available_at": disp, "source_id": sid})
-    for pos in np.flatnonzero(ms_df["swing_high"].to_numpy(dtype=bool)):
-        if pos + orden <= t:
-            sid, disp = f"swing_high:{int(pos)}", pd.Timestamp(ltf.avail[pos + orden])
-            niveles.append({"kind": "structure", "role": "stop", "direction": "bearish", "price": float(hi[pos]), "available_at": disp, "source_id": sid})
-            niveles.append({"kind": "structure", "role": "target", "direction": "bullish", "price": float(hi[pos]), "available_at": disp, "source_id": sid})
-    for s_ in prep.setups:
-        snap = state_as_of(s_, ts)
-        if snap is not None and snap["status"] in ACTIVOS and s_.get("invalidation_price") is not None:
-            niveles.append({"kind": "setup", "role": "stop", "direction": s_["direction"], "price": float(s_["invalidation_price"]),
-                            "available_at": pd.Timestamp(s_["created_at"]), "source_id": s_["setup_id"]})
-            if snap.get("target_reference") is not None:      # objetivo estructural del propio setup, tal como estaba en `ts`
-                niveles.append({"kind": "structure", "role": "target", "direction": s_["direction"], "price": float(snap["target_reference"]),
-                                "available_at": pd.Timestamp(snap["timestamp"]), "source_id": f"{s_['setup_id']}:target"})
-    for p_ in ltf.eq_pools:
-        if p_["formed"] <= t and (p_["taken"] is None or p_["taken"] > t):
-            niveles.append({"kind": "liquidity", "role": "target", "direction": "bullish" if p_["kind"] == "EQH" else "bearish",
-                            "price": float(p_["level"]), "available_at": pd.Timestamp(ltf.avail[p_["formed"]]),
-                            "source_id": f"eq:{p_['kind']}:{p_['formed']}"})
-    niveles.sort(key=lambda n: (n["kind"], n["role"], n["direction"], n["source_id"]))
-    market_data = {"symbol": symbol, "entry_price": float(ltf.c[t]), "timestamp": ts, "levels": niveles, "confluence": conf}
-    return {"decision": decision, "market_data": market_data, "confluence": conf}
-
-
-def prefijo_maximos_iguales() -> list:
-    """23 velas previas que dejan DOS máximos casi iguales (113.00 y 112.98 → un EQH ≈ 112.99) por encima del precio de un
-    setup alcista: sirven para que existan objetivos de liquidez y estructurales a una distancia que da R:R ≥ 2."""
-    f = []
-    b = lambda o, h, l, c: f.append((o, h, l, c))
-    b(109.0, 109.6, 108.9, 109.5); b(109.5, 110.4, 109.4, 110.3); b(110.3, 111.2, 110.2, 111.1); b(111.1, 112.0, 111.0, 111.9)
-    b(111.9, 112.6, 111.8, 112.5); b(112.5, 112.9, 112.4, 112.8); b(112.8, 113.00, 112.6, 112.7)
-    b(112.7, 112.7, 112.1, 112.2); b(112.2, 112.3, 111.6, 111.7); b(111.7, 111.8, 111.2, 111.3); b(111.3, 111.9, 111.2, 111.8)
-    b(111.8, 112.4, 111.7, 112.3); b(112.3, 112.8, 112.2, 112.7); b(112.7, 112.97, 112.6, 112.9); b(112.9, 112.98, 112.5, 112.6)
-    b(112.6, 112.6, 112.0, 112.1); b(112.1, 112.1, 111.4, 111.5); b(111.5, 111.5, 110.8, 110.9); b(110.9, 110.9, 110.2, 110.3)
-    b(110.3, 110.3, 109.8, 109.9); b(109.9, 109.9, 109.5, 109.6); b(109.6, 109.7, 109.3, 109.5); b(109.5, 109.7, 109.3, 109.4)
-    return f
-
-
-def escenarios_riesgo() -> Dict[str, dict]:
-    """Escenarios simulados (para la interfaz y las pruebas): nombre → {"args": kwargs de analyze_risk, "esperado", "descripcion"}.
-    Las operaciones BUY/SELL/WAIT salen de la cadena REAL confluencia → decisión sobre datos sintéticos escalados
-    (XAUUSD ≈ 2 370, EURUSD ≈ 1.09). Las especificaciones son EJEMPLOS, no las de ningún broker."""
-    from core.confluence_engine import _escenarios_confluencia
-    esc = _escenarios_confluencia()
-    nom = list(esc)
-    kb, ks, kc = esc[nom[0]], esc[nom[1]], esc[nom[2]]
-    buy = construir_entradas_desde_pipeline(escalar_frames(kb["frames"], 22.0), "XAUUSD", kb["config"])
-    sell = construir_entradas_desde_pipeline(escalar_frames(ks["frames"], 0.01), "EURUSD", ks["config"])
-    wait = construir_entradas_desde_pipeline(escalar_frames(kc["frames"], 22.0), "XAUUSD", kc["config"])
-    sp = ESPECIFICACIONES_DE_EJEMPLO
-    spA, spB, spE = (sp[k] for k in ("XAUUSD · contrato 100 oz (ejemplo A)", "XAUUSD · contrato 10 oz (ejemplo B)", "EURUSD · lote de 100 000 (ejemplo)"))
-    ts_dec = pd.Timestamp(buy["decision"]["timestamp"])
-
-    def args(ent, specs, equity=20000.0, **cambios):
-        a = {"decision_result": copy.deepcopy(ent["decision"]), "market_data": copy.deepcopy(ent["market_data"]),
-             "account_data": cuenta_de_ejemplo(equity), "instrument_specs": copy.deepcopy(specs), "config": None, "as_of": None}
-        a.update(cambios)
-        return a
-
-    def con(ent, specs, md=None, acc=None, **kw):
-        a = args(ent, specs, **kw)
-        for k, v in (md or {}).items():
-            if v is None:
-                a["market_data"].pop(k, None)
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+# RISK_MODULE solo se usa en las pruebas de mutación (tests/audit_lookahead_risk_engine.py --seccion M)
+_RE = importlib.import_module(os.environ.get("RISK_MODULE", "core.risk_engine"))
+analyze_risk, RiskConfig, LIMITES_ABSOLUTOS = _RE.analyze_risk, _RE.RiskConfig, _RE.LIMITES_ABSOLUTOS
+from core.risk_engine import ESPECIFICACIONES_DE_EJEMPLO, cuenta_de_ejemplo, escenarios_riesgo  # noqa: E402
+from core.confluence_engine import _normalizar  # noqa: E402
+
+SPEC_A = ESPECIFICACIONES_DE_EJEMPLO["XAUUSD · contrato 100 oz (ejemplo A)"]
+SPEC_B = ESPECIFICACIONES_DE_EJEMPLO["XAUUSD · contrato 10 oz (ejemplo B)"]
+SPEC_E = ESPECIFICACIONES_DE_EJEMPLO["EURUSD · lote de 100 000 (ejemplo)"]
+TS = pd.Timestamp("2025-06-02 09:15:00")
+DOS = {"max_open_positions": 2}   # el valor por defecto es 1 operación simultánea; estas pruebas necesitan una posición ya abierta
+
+
+def _p(*a):
+    print("      ", *a)
+
+
+@lru_cache(maxsize=None)
+def _escenarios():
+    return escenarios_riesgo()
+
+
+def esc(prefijo):
+    """Argumentos (copia fresca) del escenario simulado cuyo nombre empieza por `prefijo`."""
+    for nombre, e in _escenarios().items():
+        if nombre.startswith(prefijo):
+            return copy.deepcopy(e["args"])
+    raise KeyError(prefijo)
+
+
+def decision_sintetica(lado="BUY", ts=TS, minutos=30, **extra):
+    d = {"decision": lado, "direction": "bullish" if lado == "BUY" else "bearish", "timestamp": ts, "as_of": ts,
+         "valid_until": ts + pd.Timedelta(minutes=minutos), "input_status": "ok", "supporting_evidence": []}
+    d.update(extra)
+    return d
+
+
+def manual(lado="BUY", symbol="XAUUSD", entrada=2350.0, sl=None, tp=None, specs=SPEC_A, equity=10000.0, config=None, levels=None, **acc):
+    """Operación armada a mano (sin pipeline): precios exactos para verificar la aritmética."""
+    md = {"symbol": symbol, "entry_price": entrada, "timestamp": TS}
+    if sl is not None:
+        md["proposed_stop_loss"] = sl
+    if tp is not None:
+        md["proposed_take_profit"] = tp
+    if levels is not None:
+        md["levels"] = levels
+    cuenta = cuenta_de_ejemplo(equity)
+    cuenta.update(acc)
+    return dict(decision_result=decision_sintetica(lado), market_data=md, account_data=cuenta,
+                instrument_specs=copy.deepcopy(specs), config=config, as_of=None)
+
+
+def cerca(a, b, tol=1e-6):
+    return a is not None and abs(a - b) <= tol
+
+
+def rechazada(r, texto=None):
+    assert r["approved"] is False and r["status"] == "REJECTED", (r["status"], r["reason"])
+    for k in ("stop_loss", "take_profit", "risk_amount", "risk_percentage", "reward_amount", "risk_reward_ratio", "position_size"):
+        assert r[k] is None, f"una operación rechazada no debe exponer {k}={r[k]!r}"
+    assert not r["reason"].startswith("error inesperado"), r["reason"]
+    if texto:
+        assert texto.lower() in r["reason"].lower(), (texto, r["reason"])
+    return r
+
+
+# ───────────────────────────── 1 ─────────────────────────────
+def test_01_buy_valido():
+    a = esc("1 ·")
+    r = analyze_risk(**a)
+    assert r["approved"] is True and r["status"] == "APPROVED" and r["symbol"] == "XAUUSD"
+    assert r["direction"] == "bullish" and r["side"] == "BUY" and r["missing_data"] == [] and r["warnings"] == []
+    # cálculo a mano (entrada 2371.60, mínimo del sweep 2322.10):
+    #   margen 0.02% × 2371.60 = 0.47432 → SL bruto 2321.62568 → al tick hacia fuera = 2321.62
+    #   distancia 49.98 → pérdida por lote = 49.98/0.01 × 1.0 = 4998.00; presupuesto 0.5% × 20 000 = 100
+    #   lote bruto 100/4998 = 0.0200080 → hacia abajo 0.02 → riesgo 0.02×4998 = 99.96 (0.4998%)
+    #   TP = 2371.60 + 2×49.98 = 2471.56; beneficio 0.02 × (99.96/0.01) × 1.0 = 199.92
+    assert r["entry_price"] == a["market_data"]["entry_price"] and cerca(r["entry_price"], 2371.6, 1e-6)
+    assert cerca(r["stop_loss"], 2321.62) and cerca(r["take_profit"], 2471.56) and cerca(r["risk_reward_ratio"], 2.0, 1e-6)
+    assert cerca(r["loss_per_lot"], 4998.0) and cerca(r["position_size"], 0.02) and cerca(r["risk_amount"], 99.96)
+    assert cerca(r["risk_percentage"], 0.4998, 1e-6) and cerca(r["reward_amount"], 199.92) and cerca(r["maximum_allowed_loss"], 200.0)
+    assert r["stop_loss"] < r["entry_price"] < r["take_profit"] and r["position_size_unit"] == "lots"
+    sid = [e["id"].split(":", 2)[-1] for e in a["decision_result"]["supporting_evidence"] if e["category"] == "setup"][0]
+    assert r["stop_loss_source"] == f"setup:{sid}", r["stop_loss_source"]
+    assert r["timestamp"] == r["reference_time"] and r["config_used"]["risk_per_trade_pct"] == 0.5
+    _p(f"BUY aprobado: entrada {r['entry_price']:.2f}, SL {r['stop_loss']} (invalidación del setup), TP {r['take_profit']}, "
+       f"{r['position_size']} lotes, riesgo ${r['risk_amount']} ({r['risk_percentage']:.4f}%), R:R {r['risk_reward_ratio']}")
+
+
+# ───────────────────────────── 2 ─────────────────────────────
+def test_02_sell_valido():
+    a = esc("3 ·")
+    r = analyze_risk(**a)
+    assert r["approved"] and r["side"] == "SELL" and r["direction"] == "bearish" and r["symbol"] == "EURUSD"
+    assert r["take_profit"] < r["entry_price"] < r["stop_loss"]
+    # comprobación independiente de la aritmética con los números reales de la salida:
+    dist = round(r["stop_loss"] - r["entry_price"], 5)
+    assert cerca(r["loss_per_lot"], dist / 0.00001 * 1.0, 1e-3)                  # (distancia/tick_size) × tick_value
+    assert cerca(r["risk_amount"], r["position_size"] * r["loss_per_lot"], 1e-6)
+    assert r["risk_amount"] <= 0.005 * 20000 + 1e-9 and cerca(r["risk_reward_ratio"], 2.0, 1e-3)
+    assert cerca(r["take_profit"], round(r["entry_price"] - 2 * dist, 5), 2e-5)
+    assert abs((r["position_size"] * 100) - round(r["position_size"] * 100)) < 1e-9   # múltiplo de 0.01
+    _p(f"SELL aprobado (EURUSD): entrada {r['entry_price']:.5f}, SL {r['stop_loss']}, TP {r['take_profit']}, {r['position_size']} lotes, riesgo ${r['risk_amount']:.2f}")
+
+
+# ───────────────────────────── 3 ─────────────────────────────
+def test_03_wait_rechazado():
+    r = rechazada(analyze_risk(**esc("4 ·")), "NO TRADE")
+    assert r["status"] == "REJECTED" and r["calculation_for_reference"] is None
+    a = manual()
+    a["decision_result"] = decision_sintetica("BUY") | {"decision": "WAIT", "direction": None}
+    rechazada(analyze_risk(**a), "NO TRADE")
+    a["market_data"], a["account_data"] = None, None      # WAIT manda: ni siquiera se evalúa el resto
+    rechazada(analyze_risk(**a), "NO TRADE")
+    for malo in ("BUY?", None, 7, "SELL ", {}):             # solo se aceptan BUY/SELL válidos
+        b = manual()
+        b["decision_result"] = decision_sintetica("BUY") | {"decision": malo}
+        rechazada(analyze_risk(**b))
+    _p("WAIT → REJECTED 'NO TRADE', incluso con el resto de las entradas corruptas; decisiones no BUY/SELL tampoco se aprueban")
+
+
+# ───────────────────────────── 4 ─────────────────────────────
+def test_04_stop_loss_incorrecto():
+    rechazada(analyze_risk(**manual("BUY", sl=2353.0)), "lado incorrecto")           # SL sobre la entrada en un BUY
+    rechazada(analyze_risk(**manual("SELL", sl=2347.0)), "lado incorrecto")          # SL bajo la entrada en un SELL
+    rechazada(analyze_risk(**manual("BUY", sl=2350.0)), "lado incorrecto")           # SL = entrada
+    for malo in (float("nan"), -5.0, 0.0, "2347", float("inf")):
+        rechazada(analyze_risk(**manual("BUY", sl=malo)), "inválido")
+    rechazada(analyze_risk(**esc("5 ·")), "lado incorrecto")                         # escenario real
+    _p("SL del lado incorrecto, igual a la entrada o inválido → REJECTED (en BUY y en SELL)")
+    # niveles de invalidación del lado incorrecto (calculados): se descartan; con uno válido se usa ese
+    mal = {"kind": "setup", "role": "stop", "direction": "bullish", "price": 2355.0, "available_at": TS, "source_id": "setup-malo"}
+    r = rechazada(analyze_risk(**manual("BUY", levels=[mal])), "lado incorrecto")
+    bien = {"kind": "structure", "role": "stop", "direction": "bullish", "price": 2340.0, "available_at": TS, "source_id": "swing_low:1"}
+    r = analyze_risk(**manual("BUY", levels=[mal, bien]))
+    assert r["approved"] and r["stop_loss_source"] == "structure:swing_low:1" and any("lado incorrecto" in w for w in r["warnings"]), r["reason"]
+    # distancias mínima/máxima
+    rechazada(analyze_risk(**manual("BUY", sl=2349.9)), "mínima")                     # 0.0043% < 0.03%
+    rechazada(analyze_risk(**manual("BUY", sl=2250.0)), "máxima")                     # 4.26% > 2.5%
+    # con el máximo ampliado a 5% sí pasa la validación de distancia; con equity 100 000: presupuesto $500, pérdida/lote 100/0.01 = $10 000 → 0.05 lotes
+    r = analyze_risk(**manual("BUY", sl=2250.0, equity=100000.0, config={"max_stop_distance_pct": 5.0}))
+    assert r["approved"] and cerca(r["position_size"], 0.05) and cerca(r["risk_amount"], 500.0)
+    rechazada(analyze_risk(**manual("BUY", sl=2250.0, config={"max_stop_distance_pct": 5.0})), "lote mínimo")      # equity 10 000: el lote mínimo arriesgaría $100 > $50
+    _p("nivel del lado incorrecto se descarta (con aviso); distancia fuera de [0.03%, 2.5%] → REJECTED; los límites son configurables")
+
+
+# ───────────────────────────── 5 ─────────────────────────────
+def test_05_take_profit_incorrecto():
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, tp=2345.0)), "lado incorrecto")
+    rechazada(analyze_risk(**manual("SELL", sl=2353.0, tp=2355.0)), "lado incorrecto")
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, tp=2350.0)), "lado incorrecto")   # TP = entrada
+    for malo in (float("nan"), -1.0, "x"):
+        rechazada(analyze_risk(**manual("BUY", sl=2347.0, tp=malo)), "inválido")
+    rechazada(analyze_risk(**esc("6 ·")), "lado incorrecto")
+    # objetivos de liquidez del lado incorrecto
+    liq_mal = {"kind": "liquidity", "role": "target", "direction": "bullish", "price": 2340.0, "available_at": TS, "source_id": "eq:EQH:5"}
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, levels=[liq_mal], config={"tp_mode": "liquidity"})), "objetivo de liquidez")
+    r = analyze_risk(**manual("BUY", sl=2347.0, levels=[liq_mal], config={"tp_mode": "liquidity_or_rr"}))
+    assert r["approved"] and cerca(r["take_profit"], 2356.0) and r["take_profit_source"] == "rr:2"
+    assert any("lado incorrecto" in w for w in r["warnings"]) and any("Take Profit por relación" in w for w in r["warnings"])
+    _p("TP propuesto del lado incorrecto/igual a la entrada/inválido → REJECTED; liquidez del lado incorrecto se ignora (en 'liquidity_or_rr' cae al R:R con aviso)")
+
+
+# ───────────────────────────── 6 ─────────────────────────────
+def test_06_riesgo_superior_al_maximo():
+    for cfg in ({"risk_per_trade_pct": 1.5}, {"risk_per_trade_pct": 2.5, "max_risk_per_trade_pct": 2.5}, {"max_risk_per_trade_pct": 3.0}):
+        try:
+            analyze_risk(**manual("BUY", sl=2347.0, config=cfg))
+            raise AssertionError(f"debía rechazar la configuración {cfg}")
+        except ValueError:
+            pass
+    _p("riesgo objetivo > máximo, o por encima del techo absoluto de 2% → ValueError (la configuración permisiva no se acepta)")
+    # el lote mínimo (0.01) arriesgaría 0.01 × 300 = $3.00; con equity 500 el máximo (1%) es $5.00 → cabe; con 200 no
+    r = rechazada(analyze_risk(**manual("BUY", sl=2347.0, equity=200.0)), "lote mínimo")
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, equity=200.0, config={"allow_min_lot_above_target": True})), "lote mínimo")
+    _p("equity 200: el lote mínimo arriesgaría $3.00 > máximo 1% ($2.00) → REJECTED, incluso con allow_min_lot_above_target")
+    # equity 500: objetivo 0.5% = $2.50 < $3.00 (lote mínimo) ≤ máximo 1% = $5.00
+    r = rechazada(analyze_risk(**manual("BUY", sl=2347.0, equity=500.0)), "lote mínimo")
+    r = analyze_risk(**manual("BUY", sl=2347.0, equity=500.0, config={"allow_min_lot_above_target": True}))
+    assert r["approved"] and cerca(r["position_size"], 0.01) and cerca(r["risk_amount"], 3.0) and r["risk_percentage"] <= 1.0
+    assert any("lote mínimo" in w for w in r["warnings"])
+    _p("equity 500: por defecto REJECTED; con allow_min_lot_above_target → 0.01 lotes, riesgo $3.00 (0.6%) ≤ máximo, con aviso")
+    # propiedad: en 400 combinaciones aleatorias, un riesgo aprobado NUNCA supera el máximo configurado
+    rng = random.Random(12345)
+    aprobadas = 0
+    for _ in range(400):
+        tick = rng.choice([0.01, 0.1, 0.0001, 0.00001]); contrato = rng.choice([1.0, 10.0, 100.0, 100000.0])
+        vmin = rng.choice([0.01, 0.1, 1.0]); paso = rng.choice([0.01, 0.05, 0.1, 1.0])
+        specs = {"symbol": "XAUUSD", "tick_size": tick, "tick_value": tick * contrato * rng.choice([1.0, 0.5, 2.0]), "contract_size": contrato,
+                 "volume_min": vmin, "volume_max": vmin * rng.choice([5, 50, 500]), "volume_step": paso}
+        equity = rng.uniform(300, 800000); entrada = rng.uniform(1, 3500); pct = rng.uniform(0.04, 2.4)
+        riesgo = rng.choice([0.1, 0.25, 0.5, 1.0]); maxr = rng.choice([1.0, 1.5, 2.0])
+        cfg = {"risk_per_trade_pct": min(riesgo, maxr), "max_risk_per_trade_pct": maxr, "allow_min_lot_above_target": rng.random() < 0.5}
+        lado = rng.choice(["BUY", "SELL"])
+        sl = entrada * (1 - pct / 100) if lado == "BUY" else entrada * (1 + pct / 100)
+        tp = entrada + (entrada - sl) * 2.1
+        r = analyze_risk(**manual(lado, entrada=entrada, sl=sl, tp=tp, specs=specs, equity=equity, config=cfg))
+        if r["approved"]:
+            aprobadas += 1
+            assert r["risk_amount"] <= equity * maxr / 100 + 1e-6, (r["risk_amount"], equity * maxr / 100)
+            assert r["risk_percentage"] <= maxr + 1e-9 and r["risk_reward_ratio"] >= 2.0 - 1e-9
+            assert specs["volume_min"] - 1e-12 <= r["position_size"] <= specs["volume_max"] + 1e-12
+            if lado == "BUY":
+                assert r["stop_loss"] < r["entry_price"] < r["take_profit"]
             else:
-                a["market_data"][k] = v
-        for k, v in (acc or {}).items():
-            a["account_data"][k] = v
-        return a
-    e_b = buy["market_data"]["entry_price"]
-    S: Dict[str, dict] = {}
+                assert r["take_profit"] < r["entry_price"] < r["stop_loss"]
+        else:
+            rechazada(r)
+    assert aprobadas > 60, aprobadas
+    _p(f"propiedad en 400 casos aleatorios (contratos, ticks, lotes y límites distintos): {aprobadas} aprobados, ninguno superó el riesgo máximo ni el lado correcto")
 
-    def add(nombre, a, esperado, desc):
-        S[nombre] = {"args": a, "esperado": esperado, "descripcion": desc}
-    add("1 · BUY aprobado — XAUUSD, contrato 100 oz (ejemplo A)", args(buy, spA), "APPROVED", "Cadena real confluencia→decisión BUY; SL en la invalidación del setup, TP a 2:1.")
-    add("2 · BUY aprobado — el MISMO XAUUSD con OTRO contrato (10 oz)", args(buy, spB), "APPROVED", "Mismo riesgo en dinero, lote 10 veces mayor: el contrato sale de las especificaciones, no del motor.")
-    add("3 · SELL aprobado — EURUSD", args(sell, spE), "APPROVED", "Cadena real confluencia→decisión SELL; SL por encima de la entrada.")
-    add("4 · WAIT → NO TRADE", args(wait, spA), "REJECTED", "Una decisión WAIT nunca produce una operación.")
-    add("5 · Stop Loss propuesto del lado incorrecto", con(buy, spA, md={"proposed_stop_loss": e_b * 1.01}), "REJECTED", "BUY con Stop Loss por encima de la entrada.")
-    add("6 · Take Profit propuesto del lado incorrecto", con(buy, spA, md={"proposed_take_profit": e_b * 0.99}), "REJECTED", "BUY con Take Profit por debajo de la entrada.")
-    add("7 · R:R insuficiente (1.5 < 2)", con(buy, spA, md={"proposed_stop_loss": e_b * 0.995, "proposed_take_profit": e_b * 1.0075}), "REJECTED", "Stop 0.5% y objetivo 0.75%: relación 1.5:1.")
-    add("8 · Capital muy pequeño: el lote mínimo excede el riesgo permitido", args(buy, spA, equity=300.0), "REJECTED", "No se redondea hacia arriba un lote que rompería el límite.")
-    add("9 · Capital inválido (equity ≤ 0)", args(buy, spA, equity=-100.0), "REJECTED", "Nunca se calculan posiciones con equity inválido.")
-    add("10 · Datos faltantes (sin precio de entrada)", con(buy, spA, md={"entry_price": None}), "REJECTED", "Falta un dato indispensable.")
-    add("11 · Sin niveles de invalidación disponibles", con(buy, spA, md={"levels": [], "confluence": None}), "REJECTED", "No se inventa un Stop Loss.")
-    sp_falta = copy.deepcopy(spA); sp_falta.pop("tick_value")
-    add("12 · Especificaciones del contrato incompletas (falta tick_value)", args(buy, sp_falta), "REJECTED", "No se calcula un lote ficticio.")
-    add("13 · Pérdida diaria máxima alcanzada", con(buy, spA, acc={"daily_pnl": -420.0}), "REJECTED", "Pérdida de 420 ≥ 2% de 20 000.")
-    add("14 · Límite de operaciones diarias alcanzado", con(buy, spA, acc={"trades_today": 3}), "REJECTED", "3 de 3 operaciones del día.")
-    add("15 · Ya hay una posición BUY perdedora (no se promedia)", con(buy, spA, acc={"open_positions": [
-        {"symbol": "XAUUSD", "direction": "BUY", "risk_amount": 100.0, "floating_pnl": -50.0}]}, config={"max_open_positions": 2}), "REJECTED",
-        "No se aumentan posiciones perdedoras (se permiten 2 simultáneas para que sea esta regla la que decida, no el límite por defecto de 1).")
-    add("16 · Decisión vencida (45 min después)", args(buy, spA, as_of=ts_dec + pd.Timedelta(minutes=45)), "REJECTED", "La decisión solo es vigente 30 min.")
-    add("17 · Información futura (as_of anterior a la decisión)", args(buy, spA, as_of=ts_dec - pd.Timedelta(minutes=15)), "REJECTED", "La decisión es posterior al momento evaluado.")
-    add("18 · Aprobada con riesgo REDUCIDO por la pérdida diaria restante", con(buy, spA, acc={"daily_pnl": -350.0}), "APPROVED", "Quedan $50 de pérdida diaria: el riesgo baja del objetivo de $100.")
-    add("19 · Límite de operaciones simultáneas alcanzado (máx. 1)", con(buy, spA, acc={"open_positions": [
-        {"symbol": "EURUSD", "direction": "SELL", "risk_amount": 50.0}]}), "REJECTED", "Con el valor por defecto de 1, una posición abierta ya impide abrir otra.")
-    from core.setup_engine import _a_df, _filas_alcista
-    from core.confluence_engine import _marcos_sinteticos
-    df_p = _a_df(prefijo_maximos_iguales() + _filas_alcista())
-    ent_p = construir_entradas_desde_pipeline(escalar_frames(_marcos_sinteticos("bullish", "bullish", df_p, 96.0), 22.0), "XAUUSD", kb["config"])
-    add("20 · BUY aprobado con el TP en un OBJETIVO (liquidez o estructura)", args(ent_p, spA, config={"tp_mode": "targets_or_rr"}), "APPROVED",
-        "Hay dos máximos casi iguales por encima del precio: el TP se coloca en el objetivo más cercano que cumpla el R:R mínimo.")
-    add("21 · Modo 'targets': ningún objetivo estructural alcanza el R:R mínimo", args(buy, spA, config={"tp_mode": "targets"}), "REJECTED",
-        "Los swings por encima del precio están demasiado cerca: no se inventa un objetivo; en 'targets_or_rr' caería al R:R.")
-    return S
+
+# ───────────────────────────── 7 ─────────────────────────────
+def test_07_capital_invalido():
+    for malo in (0, -100.0, float("nan"), float("inf"), None, "20000", True, [], {}):
+        a = manual("BUY", sl=2347.0)
+        a["account_data"]["equity"] = malo
+        r = rechazada(analyze_risk(**a), "capital")
+        assert r["position_size"] is None
+    a = manual("BUY", sl=2347.0)
+    del a["account_data"]["equity"]
+    assert "account_data.equity" in analyze_risk(**a)["missing_data"]
+    for malo in (0, -5.0, float("nan")):
+        a = manual("BUY", sl=2347.0)
+        a["account_data"]["day_start_equity"] = malo
+        rechazada(analyze_risk(**a), "day_start_equity")
+    rechazada(analyze_risk(**esc("9 ·")), "capital")
+    _p("equity 0, negativo, NaN, inf, None, texto, bool o ausente → REJECTED sin calcular posición; day_start_equity inválido también")
+
+
+# ───────────────────────────── 8 ─────────────────────────────
+def test_08_datos_faltantes():
+    for campo in ("symbol", "entry_price", "timestamp"):
+        a = manual("BUY", sl=2347.0)
+        del a["market_data"][campo]
+        r = rechazada(analyze_risk(**a))
+        assert f"market_data.{campo}" in r["missing_data"], campo
+    for campo in ("daily_pnl", "trades_today", "open_positions"):
+        a = manual("BUY", sl=2347.0)
+        del a["account_data"][campo]
+        r = rechazada(analyze_risk(**a))
+        assert f"account_data.{campo}" in r["missing_data"], campo
+    for campo in ("valid_until", "timestamp", "direction", "input_status"):
+        a = manual("BUY", sl=2347.0)
+        a["decision_result"][campo] = None
+        r = rechazada(analyze_risk(**a))
+        assert f"decision_result.{campo}" in r["missing_data"], campo
+    for arg in ("market_data", "account_data", "instrument_specs"):
+        a = manual("BUY", sl=2347.0)
+        a[arg] = None
+        r = rechazada(analyze_risk(**a))
+        assert arg in r["missing_data"]
+    rechazada(analyze_risk(decision_result=None, market_data=None, account_data=None, instrument_specs=None))
+    a = manual("BUY", sl=2347.0, config=DOS, open_positions=[{"symbol": "EURUSD", "direction": "SELL"}])      # posición sin riesgo conocido
+    r = rechazada(analyze_risk(**a))
+    assert any("risk_amount" in m for m in r["missing_data"])
+    r = rechazada(analyze_risk(**esc("10 ·")), "entrada")
+    assert "market_data.entry_price" in r["missing_data"]
+    r = rechazada(analyze_risk(**esc("11 ·")), "no se inventan niveles")
+    assert r["stop_loss"] is None and any("levels" in m for m in r["missing_data"])
+    _p("falta símbolo/precio/hora/cuenta/decisión → REJECTED y missing_data lo dice; sin niveles de invalidación NO se inventa un SL")
+
+
+# ───────────────────────────── 9 ─────────────────────────────
+def test_09_especificaciones_faltantes():
+    for campo in ("symbol", "tick_size", "tick_value", "contract_size", "volume_min", "volume_max", "volume_step"):
+        a = manual("BUY", sl=2347.0)
+        del a["instrument_specs"][campo]
+        r = rechazada(analyze_risk(**a), "especificaciones")
+        assert f"instrument_specs.{campo}" in r["missing_data"] and r["position_size"] is None, campo
+    for campo in ("tick_size", "tick_value", "contract_size", "volume_min", "volume_step"):
+        for malo in (0, -1.0, float("nan"), None, "0.01"):
+            a = manual("BUY", sl=2347.0)
+            a["instrument_specs"][campo] = malo
+            rechazada(analyze_risk(**a), "especificaciones")
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, specs={})), "especificaciones")
+    _p("cada una de las 7 especificaciones indispensables, ausente o inválida (0, negativa, NaN, None, texto) → REJECTED y se informa cuál falta; nunca un lote ficticio")
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, specs=SPEC_E)), "no coincide")
+    r = rechazada(analyze_risk(**manual("BUY", sl=2347.0, specs=SPEC_A | {"tick_value": 5.0})), "inconsistentes")    # 0.01×100 = 1.0 ≠ 5.0
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, specs=SPEC_A | {"volume_max": 0.005})), "volume_max")
+    ok = analyze_risk(**manual("BUY", sl=2347.0, specs=SPEC_A | {"tick_value": 5.0, "quote_currency": "EUR"}))
+    assert ok["approved"] and any("contrastar" in w for w in ok["warnings"])
+    sin_moneda = manual("BUY", sl=2347.0)
+    del sin_moneda["account_data"]["currency"]
+    assert analyze_risk(**sin_moneda)["approved"] and any("contrastar" in w for w in analyze_risk(**sin_moneda)["warnings"])
+    _p("símbolo distinto, tick_value incoherente con tick_size×contract_size (misma moneda), volume_max < volume_min → REJECTED; con otra moneda de cotización solo aviso")
+
+
+# ───────────────────────────── 10 ─────────────────────────────
+def test_10_calculo_tamano_posicion():
+    # Ej.1 XAUUSD contrato 100 oz: equity 10 000, riesgo 0.5% = $50; entrada 2350.00, SL 2347.00 → distancia 3.00
+    #   pérdida/lote = 3.00/0.01 × 1.0 = 300 → lote bruto 50/300 = 0.1666… → 0.16 → riesgo 0.16×300 = $48.00 (0.48%)
+    #   TP a 2:1 = 2350 + 6 = 2356.00 → beneficio 0.16 × (6.00/0.01 × 1.0) = 0.16 × 600 = $96.00
+    r = analyze_risk(**manual("BUY", sl=2347.0))
+    assert r["approved"] and cerca(r["loss_per_lot"], 300.0) and cerca(r["raw_volume"], 50 / 300, 1e-9)
+    assert cerca(r["position_size"], 0.16) and cerca(r["risk_amount"], 48.0) and cerca(r["risk_percentage"], 0.48)
+    assert cerca(r["take_profit"], 2356.0) and cerca(r["reward_amount"], 96.0) and cerca(r["risk_reward_ratio"], 2.0)
+    _p("Ej.1 XAUUSD (100 oz): pérdida/lote $300 → 50/300 = 0.1667 → 0.16 lotes, riesgo $48.00 (0.48%), TP 2356.00, beneficio $96.00")
+    # Ej.2 el MISMO XAUUSD en otro broker (contrato 10 oz, tick_value 0.1): pérdida/lote = 3.00/0.01 × 0.1 = $30
+    #   lote bruto 50/30 = 1.6666… → 1.66 → riesgo 1.66×30 = $49.80; beneficio 1.66 × (6.00/0.01 × 0.1) = 1.66 × 60 = $99.60
+    r = analyze_risk(**manual("BUY", sl=2347.0, specs=SPEC_B))
+    assert cerca(r["loss_per_lot"], 30.0) and cerca(r["position_size"], 1.66) and cerca(r["risk_amount"], 49.8) and cerca(r["reward_amount"], 99.6)
+    _p("Ej.2 mismo XAUUSD, contrato 10 oz: pérdida/lote $30 → 1.66 lotes, riesgo $49.80, beneficio $99.60 (contrato distinto, lote distinto)")
+    # Ej.3 EURUSD: equity 10 000; entrada 1.08500, SL 1.08300 → 0.00200 = 200 ticks de 0.00001
+    #   pérdida/lote = 200 × 1.0 = $200 → lote bruto 50/200 = 0.25 → 0.25 → riesgo $50.00 exacto (0.5%); TP 1.08900; beneficio 0.25 × 400 = $100.00
+    r = analyze_risk(**manual("BUY", symbol="EURUSD", entrada=1.085, sl=1.083, specs=SPEC_E))
+    assert cerca(r["loss_per_lot"], 200.0) and cerca(r["position_size"], 0.25) and cerca(r["risk_amount"], 50.0) and cerca(r["risk_percentage"], 0.5)
+    assert cerca(r["take_profit"], 1.089) and cerca(r["reward_amount"], 100.0)
+    _p("Ej.3 EURUSD: 200 ticks → pérdida/lote $200 → 0.25 lotes, riesgo exacto $50.00 (0.50%), TP 1.08900, beneficio $100.00")
+    # Ej.4 SELL XAUUSD simétrico: SL 2353.00 → mismo 0.16 lotes, TP 2344.00
+    r = analyze_risk(**manual("SELL", sl=2353.0))
+    assert cerca(r["position_size"], 0.16) and cerca(r["risk_amount"], 48.0) and cerca(r["take_profit"], 2344.0) and cerca(r["reward_amount"], 96.0)
+    # Ej.5 otra escala de tick con el mismo contrato económico: tick 0.1, tick_value 10 (0.1 × 100) → 3.00/0.1 × 10 = $300 (igual)
+    r = analyze_risk(**manual("BUY", sl=2347.0, specs=SPEC_A | {"tick_size": 0.1, "tick_value": 10.0}))
+    assert cerca(r["loss_per_lot"], 300.0) and cerca(r["position_size"], 0.16)
+    # Ej.6 el riesgo en dinero depende SOLO de equity y %: duplicar el equity duplica los lotes (0.33 = ⌊100/300/0.01⌋)
+    r = analyze_risk(**manual("BUY", sl=2347.0, equity=20000.0))
+    assert cerca(r["position_size"], 0.33) and cerca(r["risk_amount"], 99.0)
+    _p("Ej.4-6: SELL simétrico (0.16 lotes, TP 2344.00); otra escala de tick (mismo $300/lote); equity ×2 → 0.33 lotes, riesgo $99.00")
+
+
+# ───────────────────────────── 11 ─────────────────────────────
+def test_11_redondeo_volumen():
+    # pérdida/lote $300 (SL a 3.00); presupuesto = 0.5% × equity ⇒ lote bruto = equity × 0.005 / 300
+    cases = [(10200.0, 0.17, "bruto exactamente 0.17 → 0.17"), (10199.99, 0.16, "bruto 0.169999 → 0.16 (hacia abajo, no al más cercano)"),
+             (10190.0, 0.16, "bruto 0.16983 → 0.16"), (9600.0, 0.16, "bruto exactamente 0.16 → 0.16"), (9599.99, 0.15, "bruto 0.159999 → 0.15")]
+    for equity, esperado, _ in cases:
+        r = analyze_risk(**manual("BUY", sl=2347.0, equity=equity))
+        assert cerca(r["position_size"], esperado), (equity, r["position_size"], esperado)
+        assert r["risk_amount"] <= equity * 0.005 + 1e-9, "redondear nunca puede superar el presupuesto"
+    _p("hacia ABAJO siempre: bruto 0.169999 → 0.16, bruto exacto 0.17 → 0.17, bruto 0.159999 → 0.15; el riesgo nunca supera el presupuesto")
+    r = analyze_risk(**manual("BUY", sl=2347.0, specs=SPEC_A | {"volume_max": 0.10}))
+    assert cerca(r["position_size"], 0.10) and any("máximo permitido" in w for w in r["warnings"]) and cerca(r["risk_amount"], 30.0)
+    # rejilla anclada en volume_min: min 0.03, paso 0.02 → 0.03, 0.05, 0.07, 0.09, 0.11…; equity 6000 → bruto 0.10 → 0.09
+    r = analyze_risk(**manual("BUY", sl=2347.0, equity=6000.0, specs=SPEC_A | {"volume_min": 0.03, "volume_step": 0.02}))
+    assert cerca(r["position_size"], 0.09) and cerca(r["risk_amount"], 27.0)
+    r = analyze_risk(**manual("BUY", sl=2347.0, specs=SPEC_A | {"volume_min": 0.1, "volume_step": 0.1}))
+    assert cerca(r["position_size"], 0.1) and cerca(r["risk_amount"], 30.0)
+    r = analyze_risk(**manual("BUY", sl=2347.0, specs=SPEC_A | {"volume_min": 0.05, "volume_step": 0.05}))
+    assert cerca(r["position_size"], 0.15)
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, equity=1000.0, specs=SPEC_A | {"volume_min": 1.0, "volume_step": 1.0})), "lote mínimo")
+    _p("tope volume_max con aviso; rejilla anclada en volume_min (0.03+0.02·n → 0.09); mínimos 0.1/0.05; por debajo del lote mínimo → REJECTED")
+    # redondeo de precios al tick: SL hacia fuera, TP hacia la entrada
+    r = analyze_risk(**manual("BUY", sl=2347.004, tp=2356.009))
+    assert cerca(r["stop_loss"], 2347.00) and cerca(r["take_profit"], 2356.00) and any("redondeó" in w for w in r["warnings"])
+    r = analyze_risk(**manual("SELL", sl=2352.996, tp=2343.991))
+    assert cerca(r["stop_loss"], 2353.00) and cerca(r["take_profit"], 2344.00)
+    r = analyze_risk(**manual("SELL", sl=2353.004, tp=2343.0))
+    assert cerca(r["stop_loss"], 2353.01), r["stop_loss"]
+    _p("SL 2347.004→2347.00 (BUY, hacia fuera); SL 2353.004→2353.01 (SELL, hacia fuera); TP 2356.009→2356.00 y 2343.991→2344.00 (hacia la entrada)")
+
+
+# ───────────────────────────── 12 ─────────────────────────────
+def test_12_riesgo_beneficio_insuficiente():
+    r = rechazada(analyze_risk(**manual("BUY", sl=2347.0, tp=2354.5)), "insuficiente")        # 4.5/3.0 = 1.5 < 2
+    assert "1.5000" in r["reason"] and r["calculation_for_reference"]["risk_reward_ratio"] == 1.5
+    assert analyze_risk(**manual("BUY", sl=2347.0, tp=2354.5, config={"min_risk_reward": 1.5}))["approved"] is True
+    assert analyze_risk(**manual("BUY", sl=2347.0, tp=2356.0))["approved"] is True            # exactamente 2.0 → se acepta
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, tp=2355.99)), "insuficiente")           # 1.9967
+    rechazada(analyze_risk(**esc("7 ·")), "insuficiente")
+    for malo in (0.99, 0.5, 0.0, -1.0):
+        try:
+            analyze_risk(**manual("BUY", sl=2347.0, config={"min_risk_reward": malo, "target_risk_reward": 2.0}))
+            raise AssertionError(f"min_risk_reward={malo} debía rechazarse")
+        except ValueError:
+            pass
+    _p("R:R 1.5 < 2 → REJECTED; 1.9967 → REJECTED; exactamente 2.0 → aprobado; con min_risk_reward=1.5 pasa; no se permite un mínimo < 1:1")
+    nivel = lambda p, i: {"kind": "liquidity", "role": "target", "direction": "bullish", "price": p, "available_at": TS, "source_id": f"eq:EQH:{i}"}
+    r = analyze_risk(**manual("BUY", sl=2347.0, levels=[nivel(2353.6, 1), nivel(2357.5, 2)], config={"tp_mode": "liquidity"}))
+    assert r["approved"] and cerca(r["take_profit"], 2357.5) and cerca(r["risk_reward_ratio"], 2.5) and r["take_profit_source"] == "liquidity:eq:EQH:2"
+    assert any("R:R 1.20 < mínimo" in w or "1.20" in w for w in r["warnings"])
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, levels=[nivel(2353.6, 1)], config={"tp_mode": "liquidity"})), "liquidez")
+    r = analyze_risk(**manual("BUY", sl=2347.0, levels=[nivel(2353.6, 1)], config={"tp_mode": "liquidity_or_rr"}))
+    assert r["approved"] and cerca(r["take_profit"], 2356.0) and any("liquidez" in w for w in r["warnings"])
+    r = analyze_risk(**manual("BUY", sl=2347.0, levels=[nivel(2353.6, 1)]))                    # modo 'rr' por defecto: avisa del obstáculo
+    assert r["approved"] and cerca(r["take_profit"], 2356.0) and any("antes del Take Profit" in w for w in r["warnings"])
+    _p("TP en liquidez: salta el nivel con R:R 1.20 y usa el de 2.50; 'liquidity' sin nivel válido → REJECTED; 'liquidity_or_rr' cae al R:R; modo 'rr' avisa de la liquidez intermedia")
+
+
+# ───────────────────────────── 13 ─────────────────────────────
+def test_13_perdida_diaria_maxima():
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, equity=20000.0, daily_pnl=-400.0)), "pérdida diaria")     # 2% de 20 000 = 400
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, equity=20000.0, daily_pnl=-500.0)), "pérdida diaria")
+    rechazada(analyze_risk(**esc("13 ·")), "pérdida diaria")
+    # quedan $50 (−350): el riesgo objetivo $100 se reduce a $50 → lote bruto 50/300 = 0.1667 → 0.16 → riesgo $48.00 ≤ $50
+    r = analyze_risk(**manual("BUY", sl=2347.0, equity=20000.0, daily_pnl=-350.0))
+    assert r["approved"] and cerca(r["position_size"], 0.16) and cerca(r["risk_amount"], 48.0) and cerca(r["maximum_allowed_loss"], 50.0)
+    assert any("pérdida diaria restante" in w for w in r["warnings"])
+    pleno = analyze_risk(**manual("BUY", sl=2347.0, equity=20000.0, daily_pnl=0.0))
+    ganando = analyze_risk(**manual("BUY", sl=2347.0, equity=20000.0, daily_pnl=900.0))
+    assert cerca(pleno["position_size"], 0.33) and cerca(ganando["position_size"], pleno["position_size"]), "una ganancia del día NO agranda el riesgo"
+    # la base del límite es el equity al inicio del día: 2% de 20 000 = 400 aunque ahora el equity sea 18 000
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, equity=18000.0, daily_pnl=-400.0, day_start_equity=20000.0)), "pérdida diaria")
+    # −$399 de un tope de $400 (2% de 20 000): quedan $1.00; el lote mínimo (0.01 × $300) arriesgaría $3.00 → REJECTED por lote mínimo
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, equity=18000.0, daily_pnl=-399.0, day_start_equity=20000.0)), "lote mínimo")
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, equity=20000.0, daily_pnl=-300.0, config={"max_daily_loss_pct": 1.5})), "pérdida diaria")   # 1.5% = 300
+    try:
+        analyze_risk(**manual("BUY", sl=2347.0, config={"max_daily_loss_pct": 6.0}))
+        raise AssertionError("max_daily_loss_pct sobre el techo absoluto debía rechazarse")
+    except ValueError:
+        pass
+    _p("−$400 (= 2% de 20 000) → REJECTED; −$350 → aprobado con riesgo reducido a $50 máx.; una ganancia de +$900 NO aumenta el tamaño; base = equity al inicio del día")
+
+
+# ───────────────────────────── 14 ─────────────────────────────
+def test_14_limite_de_operaciones():
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, trades_today=3)), "operaciones diarias")
+    assert analyze_risk(**manual("BUY", sl=2347.0, trades_today=2))["approved"] is True
+    rechazada(analyze_risk(**esc("14 ·")), "operaciones diarias")
+    assert analyze_risk(**manual("BUY", sl=2347.0, trades_today=4, config={"max_daily_trades": 5}))["approved"] is True
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, trades_today=5, config={"max_daily_trades": 5})), "operaciones diarias")
+    for malo in (11, 0, -1, True, 2.5):
+        try:
+            analyze_risk(**manual("BUY", sl=2347.0, config={"max_daily_trades": malo}))
+            raise AssertionError(f"max_daily_trades={malo} debía rechazarse")
+        except ValueError:
+            pass
+    for malo in (-1, 2.5, True, "3"):
+        a = manual("BUY", sl=2347.0)
+        a["account_data"]["trades_today"] = malo
+        rechazada(analyze_risk(**a))
+    _p("3 de 3 operaciones → REJECTED; 2 → aprobado; configurable hasta el techo absoluto de 10; trades_today inválido → REJECTED")
+    pos = lambda r, **k: {"symbol": "EURUSD", "direction": "SELL", "risk_amount": r, **k}
+    # operaciones simultáneas: por defecto 1 → una posición abierta ya impide abrir otra
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, open_positions=[pos(50.0)])), "simultáneas")
+    assert analyze_risk(**manual("BUY", sl=2347.0, open_positions=[]))["approved"] is True
+    assert analyze_risk(**manual("BUY", sl=2347.0, config=DOS, open_positions=[pos(50.0)]))["approved"] is True
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, config=DOS, open_positions=[pos(50.0), pos(50.0)])), "simultáneas")
+    rechazada(analyze_risk(**esc("19 ·")), "simultáneas")
+    # exposición (con 2 simultáneas permitidas): tope 3% × 10 000 = $300. Con $250 abiertos quedan $50 = el objetivo: NO hay reducción ni aviso
+    r = analyze_risk(**manual("BUY", sl=2347.0, config=DOS, open_positions=[pos(250.0)]))
+    assert r["approved"] and cerca(r["risk_amount"], 48.0) and cerca(r["maximum_allowed_loss"], 50.0) and not any("exposición" in w for w in r["warnings"])
+    # con $275 abiertos quedan $25 < objetivo $50 → presupuesto $25 → bruto 25/300 = 0.0833 → 0.08 lotes → riesgo $24.00, con aviso
+    r = analyze_risk(**manual("BUY", sl=2347.0, config=DOS, open_positions=[pos(275.0)]))
+    assert r["approved"] and cerca(r["position_size"], 0.08) and cerca(r["risk_amount"], 24.0) and cerca(r["maximum_allowed_loss"], 25.0)
+    assert any("exposición total" in w for w in r["warnings"]), r["warnings"]
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, config=DOS, open_positions=[pos(300.0)])), "exposición")
+    _p("1 posición simultánea por defecto (una abierta ya bloquea); con max_open_positions=2 se permite una y la segunda bloquea; "
+       "exposición (tope $300): $250 abiertos sin reducción, $275 → $24 (0.08 lotes) con aviso, $300 → REJECTED")
+
+
+# ───────────────────────────── 15 ─────────────────────────────
+def test_15_reproducibilidad():
+    nombres = list(_escenarios())
+    for nombre in nombres:
+        a = copy.deepcopy(_escenarios()[nombre]["args"])
+        antes = copy.deepcopy(a)
+        r1, r2 = analyze_risk(**a), analyze_risk(**a)
+        assert _normalizar(r1) == _normalizar(r2), f"{nombre}: dos corridas difieren"
+        assert _normalizar(a) == _normalizar(antes), f"{nombre}: la entrada fue modificada"
+        assert r1["status"] == _escenarios()[nombre]["esperado"], f"{nombre}: {r1['status']} ({r1['reason']})"
+    _p(f"{len(nombres)} escenarios: dos corridas idénticas, entradas intactas y el resultado esperado en cada uno")
+    codigo = ("import sys, json, hashlib; sys.path.insert(0, %r); "
+              "from core.risk_engine import analyze_risk, escenarios_riesgo; from core.confluence_engine import _normalizar; "
+              "r = {k: _normalizar(analyze_risk(**v['args'])) for k, v in escenarios_riesgo().items()}; "
+              "print(hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest())") % str(ROOT)
+    digests = set()
+    for semilla in ("0", "1", "424242"):
+        out = subprocess.run([sys.executable, "-c", codigo], capture_output=True, text=True, env=dict(os.environ, PYTHONHASHSEED=semilla))
+        assert out.returncode == 0, out.stderr[-400:]
+        digests.add(out.stdout.strip())
+    assert len(digests) == 1, digests
+    _p(f"3 procesos con PYTHONHASHSEED distinto → mismo digest ({list(digests)[0][:16]}…) en los {len(nombres)} escenarios")
+
+
+# ───────────────────────────── extras ─────────────────────────────
+def test_16_sin_martingala_ni_promediar():
+    mismo = lambda **k: {"symbol": "XAUUSD", "direction": "BUY", "risk_amount": 50.0, **k}
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, config=DOS, open_positions=[mismo(floating_pnl=-10.0)])), "perdedoras")
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, config=DOS, open_positions=[mismo()])), "floating_pnl")           # no verificable → no se añade
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, config=DOS, open_positions=[{"symbol": "XAUUSD", "direction": "??", "risk_amount": 5.0}])), "dirección")
+    rechazada(analyze_risk(**esc("15 ·")), "perdedoras")
+    r = analyze_risk(**manual("BUY", sl=2347.0, config=DOS, open_positions=[mismo(floating_pnl=20.0)]))
+    assert r["approved"] and any("ganadora" in w for w in r["warnings"])
+    r = analyze_risk(**manual("BUY", sl=2347.0, config=DOS, open_positions=[{"symbol": "XAUUSD", "direction": "SELL", "risk_amount": 50.0, "floating_pnl": -30.0}]))
+    assert r["approved"], "una posición en sentido contrario no es 'promediar'"
+    tam = []
+    for pnl in (0.0, -50.0, -100.0, -200.0, -300.0, -350.0):
+        r = analyze_risk(**manual("BUY", sl=2347.0, equity=20000.0, daily_pnl=pnl))
+        tam.append(r["position_size"] if r["approved"] else 0.0)
+    assert all(a >= b for a, b in zip(tam, tam[1:])), tam
+    por_equity = [analyze_risk(**manual("BUY", sl=2347.0, equity=e))["position_size"] for e in (20000.0, 15000.0, 10000.0, 5000.0)]
+    assert all(a >= b for a, b in zip(por_equity, por_equity[1:])), por_equity
+    _p(f"tamaño tras pérdidas crecientes (0→−350): {tam} (nunca aumenta); con menos equity también baja: {por_equity}")
+
+
+def test_17_configuracion_permisiva_rechazada():
+    A = LIMITES_ABSOLUTOS
+    casos = [{"risk_per_trade_pct": A["risk_per_trade_pct"] + 0.01, "max_risk_per_trade_pct": A["max_risk_per_trade_pct"]},
+             {"max_risk_per_trade_pct": A["max_risk_per_trade_pct"] + 0.01}, {"max_daily_loss_pct": A["max_daily_loss_pct"] + 0.1},
+             {"max_daily_trades": A["max_daily_trades"] + 1}, {"max_open_positions": A["max_open_positions"] + 1},
+             {"max_total_risk_pct": A["max_total_risk_pct"] + 0.1}, {"max_stop_distance_pct": A["max_stop_distance_pct"] + 0.1},
+             {"min_risk_reward": 0.99}, {"max_daily_loss_pct": None}, {"max_daily_loss_pct": 0}, {"max_daily_trades": None},
+             {"max_risk_per_trade_pct": float("inf")}, {"risk_per_trade_pct": float("nan")}, {"risk_per_trade_pct": -0.1},
+             {"min_stop_distance_pct": 3.0, "max_stop_distance_pct": 2.0}, {"target_risk_reward": 1.5}, {"tp_mode": "mágico"},
+             {"sl_source_priority": ("ema",)}, {"sl_source_priority": ()}, {"sl_source_priority": ("setup", "setup")},
+             {"allow_min_lot_above_target": "si"}, {"límite_inventado": 1}, {"max_price_age_minutes": 0}, {"sl_buffer_pct": -1.0}]
+    for cfg in casos:
+        try:
+            analyze_risk(**manual("BUY", sl=2347.0, config=cfg))
+            raise AssertionError(f"debía rechazar la configuración {cfg}")
+        except ValueError:
+            pass
+    for cfg in (123, "x", [1]):
+        try:
+            analyze_risk(**manual("BUY", sl=2347.0, config=cfg))
+            raise AssertionError("debía rechazar un tipo de configuración inválido")
+        except ValueError:
+            pass
+    ok = RiskConfig(risk_per_trade_pct=A["risk_per_trade_pct"], max_risk_per_trade_pct=A["max_risk_per_trade_pct"], max_daily_loss_pct=A["max_daily_loss_pct"])
+    r = analyze_risk(**manual("BUY", sl=2347.0, config=ok))
+    assert r["approved"] and cerca(r["position_size"], 0.66) and cerca(r["risk_amount"], 198.0) and r["risk_percentage"] <= 2.0
+    antes = copy.deepcopy(ok.__dict__)
+    analyze_risk(**manual("BUY", sl=2347.0, config=ok))
+    assert ok.__dict__ == antes
+    _p(f"{len(casos)} configuraciones permisivas/inválidas rechazadas (techos absolutos, None/0, NaN, R:R < 1, claves desconocidas…); los valores máximos permitidos sí funcionan")
+
+
+def test_18_informacion_futura_y_vigencia():
+    a = manual("BUY", sl=2347.0)
+    ts = TS
+    # decisión posterior a as_of, con el precio FRESCO y anterior a as_of: solo debe disparar la guarda de la decisión
+    d1 = manual("BUY", sl=2347.0)
+    d1["market_data"]["timestamp"] = ts - pd.Timedelta(minutes=10)
+    r = rechazada(analyze_risk(**(d1 | {"as_of": ts - pd.Timedelta(minutes=5)})), "la decisión es posterior")
+    assert [c["id"] for c in r["checks"] if not c["passed"]] == ["future_decision"], r["checks"]
+    rechazada(analyze_risk(**(a | {"as_of": ts - pd.Timedelta(minutes=1)})), "posterior")                                            # (aquí también el precio es futuro)
+    assert analyze_risk(**(a | {"as_of": ts}))["approved"] is True
+    rechazada(analyze_risk(**(a | {"as_of": ts + pd.Timedelta(minutes=31)})), "vigente")                                             # decisión vencida
+    b = manual("BUY", sl=2347.0)
+    b["market_data"]["timestamp"] = ts + pd.Timedelta(minutes=5)                                                                      # precio posterior a as_of
+    rechazada(analyze_risk(**(b | {"as_of": ts})), "precio de entrada es posterior")
+    c = manual("BUY", sl=2347.0)
+    c["decision_result"]["valid_until"] = ts + pd.Timedelta(hours=3)
+    rechazada(analyze_risk(**(c | {"as_of": ts + pd.Timedelta(minutes=16)})), "máximo 15")                                          # precio viejo (16 > 15)
+    assert analyze_risk(**(c | {"as_of": ts + pd.Timedelta(minutes=15)}))["approved"] is True
+    assert analyze_risk(**(c | {"as_of": ts + pd.Timedelta(minutes=40), "config": {"max_price_age_minutes": 60.0}}))["approved"] is True
+    rechazada(analyze_risk(**(a | {"as_of": "esto no es fecha"})), "as_of")
+    assert analyze_risk(**(a | {"as_of": ts.tz_localize("UTC")}))["approved"] is True
+    assert analyze_risk(**(a | {"as_of": ts.tz_localize("UTC").tz_convert("America/New_York")}))["approved"] is True
+    rechazada(analyze_risk(**esc("16 ·")), "vigente")
+    rechazada(analyze_risk(**esc("17 ·")), "posterior")
+    _p("decisión posterior a as_of / vencida / precio posterior / precio de >15 min / as_of inválido → REJECTED; zonas horarias normalizadas")
+    # niveles: solo cuentan los conocidos en la referencia temporal
+    futuro = {"kind": "setup", "role": "stop", "direction": "bullish", "price": 2340.0, "available_at": ts + pd.Timedelta(minutes=1), "source_id": "setup-futuro"}
+    r = rechazada(analyze_risk(**manual("BUY", levels=[futuro])), "no hay ningún nivel")
+    assert any("después de la referencia" in w for w in r["warnings"])
+    pasado = dict(futuro, available_at=ts, source_id="setup-pasado")
+    assert analyze_risk(**manual("BUY", levels=[futuro, pasado]))["stop_loss_source"] == "setup:setup-pasado"
+    sin_fecha = {k: v for k, v in pasado.items() if k != "available_at"}
+    rechazada(analyze_risk(**manual("BUY", levels=[sin_fecha])), "no hay ningún nivel")
+    conf_futura = {"symbol": "XAUUSD", "timestamp": ts + pd.Timedelta(minutes=5), "all_evidence": [
+        {"id": "order_block:ltf:bullish:3", "category": "order_block", "timeframe": "ltf", "direction": "bullish", "counted": True, "zone": {"top": 2345.0, "bottom": 2340.0}}]}
+    b2 = manual("BUY")
+    b2["market_data"]["confluence"] = conf_futura
+    rechazada(analyze_risk(**b2), "no hay ningún nivel")
+    _p("un nivel (o una confluencia) conocido DESPUÉS de la referencia se ignora con aviso; sin available_at válido tampoco se usa")
+
+
+def test_19_prioridad_del_stop_loss_y_order_block():
+    setup = {"kind": "setup", "role": "stop", "direction": "bullish", "price": 2342.0, "available_at": TS, "source_id": "S1"}
+    estr = {"kind": "structure", "role": "stop", "direction": "bullish", "price": 2345.0, "available_at": TS, "source_id": "swing_low:9"}
+    conf_ob = {"symbol": "XAUUSD", "timestamp": TS, "all_evidence": [
+        {"id": "order_block:ltf:bullish:3", "category": "order_block", "timeframe": "ltf", "direction": "bullish", "counted": True, "zone": {"top": 2348.0, "bottom": 2343.0}},
+        {"id": "order_block:htf:bullish:1", "category": "order_block", "timeframe": "htf", "direction": "bullish", "counted": True, "zone": {"top": 2300.0, "bottom": 2290.0}},
+        {"id": "order_block:ltf:bearish:7", "category": "order_block", "timeframe": "ltf", "direction": "bearish", "counted": True, "zone": {"top": 2400.0, "bottom": 2390.0}},
+        {"id": "order_block:ltf:bullish:9", "category": "order_block", "timeframe": "ltf", "direction": "bullish", "counted": False, "zone": {"top": 2349.0, "bottom": 2344.0}}]}
+    def sl_de(levels, cfg=None, conf=None):
+        a = manual("BUY", levels=levels, config=cfg)
+        if conf is not None:
+            a["market_data"]["confluence"] = conf
+        return analyze_risk(**a)
+    r = sl_de([setup, estr], conf=conf_ob)
+    assert r["stop_loss_source"] == "setup:S1" and cerca(r["stop_loss"], 2341.53), (r["stop_loss_source"], r["stop_loss"])      # 2342 − 0.47 = 2341.53
+    r = sl_de([estr], conf=conf_ob)
+    assert r["stop_loss_source"].startswith("order_block:order_block:ltf:bullish:3") and cerca(r["stop_loss"], 2342.53), (r["stop_loss_source"], r["stop_loss"])   # base de la zona 2343 − 0.47
+    r = sl_de([estr])
+    assert r["stop_loss_source"] == "structure:swing_low:9" and cerca(r["stop_loss"], 2344.53)
+    r = sl_de([setup, estr], cfg={"sl_source_priority": ("structure", "setup")})
+    assert r["stop_loss_source"] == "structure:swing_low:9"
+    r = sl_de([setup], cfg={"sl_source_priority": ("structure", "order_block")})
+    rechazada(r, "no hay ningún nivel")
+    lejos = dict(setup, price=2200.0, source_id="S-lejos")                 # 6.4% de distancia > 2.5%: se salta al siguiente
+    r = sl_de([lejos, estr])
+    assert r["stop_loss_source"] == "structure:swing_low:9" and any("máxima" in w for w in r["warnings"])
+    r = sl_de([setup], cfg={"sl_buffer_pct": 0.0})
+    assert cerca(r["stop_loss"], 2342.0)
+    r = sl_de([setup], cfg={"sl_buffer_pct": 0.1})                          # 0.1% × 2350 = 2.35 → 2339.65
+    assert cerca(r["stop_loss"], 2339.65)
+    # el setup que respalda la decisión se prefiere aunque haya otro más cercano
+    a = manual("BUY", levels=[dict(setup, price=2346.0, source_id="OTRO"), dict(setup, price=2338.0, source_id="MIO")])
+    a["decision_result"]["supporting_evidence"] = [{"id": "setup:ltf:MIO", "category": "setup"}]
+    assert analyze_risk(**a)["stop_loss_source"] == "setup:MIO"
+    _p("prioridad setup → order block → estructura (configurable); OB de la confluencia usa solo zonas LTF contadas de la dirección; margen configurable; el setup de la decisión se prefiere")
+
+
+def test_20_simbolo_decision_y_apalancamiento():
+    a = manual("BUY", sl=2347.0)
+    a["market_data"]["confluence"] = {"symbol": "EURUSD", "timestamp": TS, "all_evidence": []}
+    rechazada(analyze_risk(**a), "confluencia")
+    r = analyze_risk(**(manual("BUY", sl=2347.0, symbol="XAU/USD") | {"instrument_specs": SPEC_A | {"symbol": "xauusd"}}))
+    assert r["approved"], "el símbolo se compara sin importar mayúsculas ni separadores"
+    for cambio in ({"input_status": "invalid"}, {"direction": "bearish"}, {"valid_until": None}):
+        b = manual("BUY", sl=2347.0)
+        b["decision_result"].update(cambio)
+        rechazada(analyze_risk(**b))
+    rechazada(analyze_risk(**(manual("BUY", sl=2347.0) | {"decision_result": "BUY"})), "dict")
+    # apalancamiento nocional (opcional): 0.16 lotes × 100 oz × 2350 = $37 600 → 3.76× sobre $10 000
+    assert analyze_risk(**manual("BUY", sl=2347.0, config={"max_notional_leverage": 5.0}))["approved"] is True
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, config={"max_notional_leverage": 3.0})), "apalancamiento")
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, specs=SPEC_A | {"quote_currency": "EUR"}, config={"max_notional_leverage": 5.0})), "quote_currency")
+    r = rechazada(analyze_risk(**manual("BUY", sl=2347.0, config={"max_notional_leverage": 5.0, "max_open_positions": 2},
+                                        open_positions=[{"symbol": "EURUSD", "direction": "SELL", "risk_amount": 10.0}])), "nocional")
+    assert any("notional" in m for m in r["missing_data"])
+    _p("símbolo de confluencia/especificaciones distinto → REJECTED; decisión con input_status ≠ ok, dirección inconsistente o sin valid_until → REJECTED; apalancamiento nocional opcional (3.76× vs 3×/5×)")
+
+
+def test_21_escenarios_simulados_de_la_interfaz():
+    for nombre, e in _escenarios().items():
+        r = analyze_risk(**copy.deepcopy(e["args"]))
+        assert r["status"] == e["esperado"], f"{nombre}: {r['status']} — {r['reason']}"
+        assert not r["reason"].startswith("error inesperado"), nombre
+        assert r["approved"] == (r["status"] == "APPROVED")
+        if r["approved"]:
+            assert r["missing_data"] == [] and r["stop_loss"] and r["take_profit"] and r["position_size"] and r["rejection_reasons"] == []
+        else:
+            assert r["rejection_reasons"] and r["position_size"] is None
+    aprobados = sum(1 for e in _escenarios().values() if e["esperado"] == "APPROVED")
+    _p(f"{len(_escenarios())} escenarios de la interfaz: {aprobados} aprobados y {len(_escenarios()) - aprobados} rechazados, todos con el resultado esperado")
+
+
+def test_22_tp_por_rr_con_entrada_fuera_de_la_rejilla():
+    """Regresión (hallada por la auditoría): con la entrada fuera de la rejilla de ticks, el TP calculado a 2:1 no puede
+    quedar en 1.9999… y hacer que el motor rechace su propia operación."""
+    from decimal import Decimal
+    # entrada 2384.803 (no es múltiplo de 0.01), SL propuesto 2381.50 → distancia 3.303; TP exacto a 2:1 = 2391.409 → al tick hacia fuera = 2391.41
+    r = analyze_risk(**manual("BUY", entrada=2384.803, sl=2381.5))
+    assert r["approved"], r["reason"]
+    assert cerca(r["take_profit"], 2391.41) and r["risk_reward_ratio"] >= 2.0, (r["take_profit"], r["risk_reward_ratio"])
+    exacto = (Decimal(str(r["take_profit"])) - Decimal("2384.803")) / (Decimal("2384.803") - Decimal(str(r["stop_loss"])))
+    assert exacto >= Decimal(2), f"R:R exacto {exacto}"
+    r = analyze_risk(**manual("SELL", entrada=2384.803, sl=2388.1))
+    assert r["approved"] and r["risk_reward_ratio"] >= 2.0 and r["take_profit"] < 2384.803
+    # propiedad: 400 entradas/niveles aleatorios fuera de la rejilla → el R:R calculado NUNCA queda por debajo del mínimo
+    rng = random.Random(777)
+    aprobadas = 0
+    for _ in range(400):
+        tick = rng.choice([0.01, 0.1, 0.00001, 0.0001])
+        entrada = rng.uniform(1, 3000) + rng.random() * tick * 0.9             # fuera de la rejilla casi siempre
+        lado = rng.choice(["BUY", "SELL"])
+        nivel = entrada * (1 - rng.uniform(0.1, 2.0) / 100) if lado == "BUY" else entrada * (1 + rng.uniform(0.1, 2.0) / 100)
+        specs = {"symbol": "XAUUSD", "tick_size": tick, "tick_value": tick * 100, "contract_size": 100.0, "volume_min": 0.01, "volume_max": 1000.0,
+                 "volume_step": 0.01, "quote_currency": "USD"}
+        lv = [{"kind": "setup", "role": "stop", "direction": "bullish" if lado == "BUY" else "bearish", "price": nivel, "available_at": TS, "source_id": "N"}]
+        r = analyze_risk(**manual(lado, entrada=entrada, specs=specs, equity=rng.uniform(50000, 900000), levels=lv))
+        assert "relación riesgo-beneficio" not in r["reason"], (lado, entrada, nivel, r["reason"])
+        if r["approved"]:
+            aprobadas += 1
+            e, sl, tp = Decimal(str(r["entry_price"])), Decimal(str(r["stop_loss"])), Decimal(str(r["take_profit"]))
+            assert abs(tp - e) / abs(e - sl) >= Decimal(2), (lado, entrada, r["stop_loss"], r["take_profit"])
+    assert aprobadas > 150, aprobadas
+    _p(f"entrada fuera de la rejilla (2384.803): TP {2391.41} y R:R ≥ 2.0 exacto; en 400 casos aleatorios ({aprobadas} aprobados) el R:R calculado nunca quedó bajo el mínimo")
+
+
+def test_23_tick_value_distinto_de_tick_size_por_contrato():
+    """Si la moneda de cotización ≠ moneda de la cuenta, tick_value (ya convertido por el broker) NO es tick_size × contract_size.
+    La pérdida por lote debe salir de tick_value; el contrato no puede intervenir."""
+    # USDJPY con cuenta en USD: precio 150.00, tick 0.001, contrato 100 000, el broker informa tick_value = 0.6667 USD por tick y lote
+    usdjpy = {"symbol": "USDJPY", "tick_size": 0.001, "tick_value": 0.6667, "contract_size": 100000.0, "volume_min": 0.01,
+              "volume_max": 100.0, "volume_step": 0.01, "quote_currency": "JPY", "volume_unit": "lots"}
+    #   SL 149.50 → distancia 0.50 = 500 ticks → pérdida/lote = 500 × 0.6667 = 333.35 USD
+    #   presupuesto 0.5% × 10 000 = 50 → lote bruto 50/333.35 = 0.149992… → 0.14 → riesgo 0.14 × 333.35 = 46.669 (0.46669%)
+    #   TP a 2:1 = 150.00 + 1.00 = 151.00 → beneficio 0.14 × (1.00/0.001 × 0.6667) = 0.14 × 666.7 = 93.338
+    r = analyze_risk(**manual("BUY", symbol="USDJPY", entrada=150.0, sl=149.5, specs=usdjpy))
+    assert r["approved"], r["reason"]
+    assert cerca(r["loss_per_lot"], 333.35) and cerca(r["position_size"], 0.14) and cerca(r["risk_amount"], 46.669)
+    assert cerca(r["risk_percentage"], 0.46669, 1e-6) and cerca(r["take_profit"], 151.0) and cerca(r["reward_amount"], 93.338)
+    assert any("contrastar" in w for w in r["warnings"]), "con otra moneda de cotización debe avisar que tick_value no se pudo contrastar"
+    # el contrato NO interviene en la pérdida: cambiarlo (100 000 → 1) no altera nada
+    r2 = analyze_risk(**manual("BUY", symbol="USDJPY", entrada=150.0, sl=149.5, specs=usdjpy | {"contract_size": 1.0}))
+    assert cerca(r2["loss_per_lot"], 333.35) and cerca(r2["position_size"], 0.14) and cerca(r2["risk_amount"], 46.669)
+    # y un tick_value incoherente SIN quote_currency conocida no se puede contrastar: se acepta con aviso, nunca se "corrige"
+    r3 = analyze_risk(**manual("BUY", symbol="USDJPY", entrada=150.0, sl=149.5, specs={k: v for k, v in usdjpy.items() if k != "quote_currency"}))
+    assert r3["approved"] and cerca(r3["loss_per_lot"], 333.35) and any("contrastar" in w for w in r3["warnings"])
+    _p("USDJPY (cuenta USD): pérdida/lote = 500 ticks × 0.6667 = $333.35 → 0.14 lotes, riesgo $46.669, beneficio $93.338; el contrato no interviene; sin quote_currency solo se avisa")
+
+
+def test_24_objetivos_estructurales_para_el_take_profit():
+    """Los objetivos estructurales (swings, target_reference del setup) pueden ser el TP; nunca se inventan niveles."""
+    est = lambda p, i, d="bullish": {"kind": "structure", "role": "target", "direction": d, "price": p, "available_at": TS, "source_id": f"swing_high:{i}"}
+    liq = lambda p, i: {"kind": "liquidity", "role": "target", "direction": "bullish", "price": p, "available_at": TS, "source_id": f"eq:EQH:{i}"}
+    # BUY entrada 2350, SL 2347 (distancia 3.00): para R:R ≥ 2 el objetivo debe estar en ≥ 2356.00
+    r = analyze_risk(**manual("BUY", sl=2347.0, levels=[est(2353.0, 1), est(2358.0, 2)], config={"tp_mode": "targets"}))
+    assert r["approved"] and cerca(r["take_profit"], 2358.0) and r["take_profit_source"] == "structure:swing_high:2" and cerca(r["risk_reward_ratio"], 8 / 3, 1e-6)
+    assert any("estructura swing_high:1" in w and "1.00" in w for w in r["warnings"]), r["warnings"]
+    # el más cercano que cumple el R:R, sea liquidez o estructura
+    r = analyze_risk(**manual("BUY", sl=2347.0, levels=[liq(2357.0, 1), est(2358.0, 2)], config={"tp_mode": "targets"}))
+    assert cerca(r["take_profit"], 2357.0) and r["take_profit_source"] == "liquidity:eq:EQH:1"
+    # los modos de liquidez IGNORAN los objetivos estructurales
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, levels=[est(2358.0, 2)], config={"tp_mode": "liquidity"})), "objetivo de liquidez")
+    r = analyze_risk(**manual("BUY", sl=2347.0, levels=[est(2358.0, 2)], config={"tp_mode": "liquidity_or_rr"}))
+    assert cerca(r["take_profit"], 2356.0) and r["take_profit_source"] == "rr:2"
+    # 'targets' sin ningún objetivo válido → REJECTED (no se inventa); 'targets_or_rr' cae al R:R con aviso
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, levels=[est(2353.0, 1)], config={"tp_mode": "targets"})), "objetivo (liquidez/estructura)")
+    rechazada(analyze_risk(**manual("BUY", sl=2347.0, levels=[], config={"tp_mode": "targets"})), "No hay niveles")
+    r = analyze_risk(**manual("BUY", sl=2347.0, levels=[est(2353.0, 1)], config={"tp_mode": "targets_or_rr"}))
+    assert r["approved"] and cerca(r["take_profit"], 2356.0) and any("Take Profit por relación" in w for w in r["warnings"]) and any("estructura" in w for w in r["warnings"])
+    # lado incorrecto, dirección contraria y niveles conocidos después de la referencia: ignorados
+    r = analyze_risk(**manual("BUY", sl=2347.0, levels=[est(2340.0, 1), est(2358.0, 2, "bearish"), dict(est(2358.0, 3), available_at=TS + pd.Timedelta(minutes=1))],
+                              config={"tp_mode": "targets_or_rr"}))
+    assert r["approved"] and r["take_profit_source"] == "rr:2" and any("lado incorrecto" in w for w in r["warnings"]) and any("después de la referencia" in w for w in r["warnings"])
+    # el modo por defecto ('rr') no usa estructura ni la menciona
+    r = analyze_risk(**manual("BUY", sl=2347.0, levels=[est(2358.0, 2)]))
+    assert cerca(r["take_profit"], 2356.0) and r["take_profit_source"] == "rr:2" and r["warnings"] == []
+    # SELL: entrada 2350, SL 2353 (3.00) → objetivo bajista en 2343.00 → R:R 7/3
+    r = analyze_risk(**manual("SELL", sl=2353.0, levels=[est(2343.0, 9, "bearish")], config={"tp_mode": "targets"}))
+    assert r["approved"] and cerca(r["take_profit"], 2343.0) and r["take_profit_source"] == "structure:swing_high:9" and cerca(r["risk_reward_ratio"], 7 / 3, 1e-6)
+    # redondeo al tick hacia la entrada (no sobreestima el beneficio): objetivo 2358.009 → 2358.00 en un BUY
+    r = analyze_risk(**manual("BUY", sl=2347.0, levels=[est(2358.009, 4)], config={"tp_mode": "targets"}))
+    assert cerca(r["take_profit"], 2358.0)
+    _p("TP en objetivo estructural (R:R 2.667), el más cercano entre liquidez y estructura, modos de liquidez los ignoran, 'targets' rechaza sin objetivo válido y 'targets_or_rr' cae al R:R con aviso")
+
+
+def test_25_valores_por_defecto_segun_la_especificacion():
+    c = RiskConfig()
+    assert (c.risk_per_trade_pct, c.max_risk_per_trade_pct, c.max_daily_loss_pct, c.min_risk_reward, c.max_daily_trades, c.max_open_positions) == (0.5, 1.0, 2.0, 2.0, 3, 1)
+    r = analyze_risk(**manual("BUY", sl=2347.0))
+    assert r["config_used"]["max_open_positions"] == 1 and r["config_used"]["risk_per_trade_pct"] == 0.5 and r["config_used"]["min_risk_reward"] == 2.0
+    assert analyze_risk(**manual("BUY", sl=2347.0, config={"max_open_positions": 5}, open_positions=[{"symbol": "EURUSD", "direction": "SELL", "risk_amount": 10.0}] * 4))["approved"] is True
+    _p("defaults: riesgo 0.5%, máximo 1%, pérdida diaria 2%, R:R 2:1, 3 operaciones por día, 1 simultánea (todas modificables hasta sus techos)")
+
+
+def _correr():
+    pruebas = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
+    fallos = 0
+    for nombre, f in pruebas:
+        print(f"\n{nombre}")
+        try:
+            f()
+            print("   [PASS]")
+        except Exception:
+            fallos += 1
+            print("   [FAIL]")
+            traceback.print_exc(limit=3)
+    print("\n" + "=" * 70)
+    print(f"RESUMEN: {len(pruebas) - fallos}/{len(pruebas)} pruebas PASS")
+    return fallos
+
+
+if __name__ == "__main__":
+    sys.exit(1 if _correr() else 0)
