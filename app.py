@@ -22,6 +22,7 @@ from core.multi_timeframe import analyze_multi_timeframe
 from core.setup_engine import detect_setups, setups_to_dataframe
 from core.confluence_engine import analyze_confluence, confluence_series
 from core.decision_engine import analyze_decision
+from core.risk_engine import analyze_risk, construir_entradas_desde_pipeline, escenarios_riesgo
 warnings.filterwarnings('ignore')
 
 st.set_page_config(page_title="MIMI-AI", page_icon="🏛️", layout="wide")
@@ -1025,7 +1026,7 @@ def monitor_automatico(par_seleccionado, stf_activo):
 # principal (barra superior con categorías). La sidebar es solo CONFIG.
 NAV_GROUPS = [
     ("Principal",    [("senal","Señal"), ("monitor","Monitor")]),
-    ("Análisis",     [("estructura","Estructura"), ("market_structure","Market Structure"), ("liquidity","Liquidity"), ("fvg","FVG"), ("order_blocks","Order Blocks"), ("multi_timeframe","Multi-Timeframe"), ("setup_engine","Setup Engine"), ("confluence_engine","Confluence Engine"), ("decision_engine","Decision Engine"), ("multitf","Multi-TF"), ("grafica","Gráfica")]),
+    ("Análisis",     [("estructura","Estructura"), ("market_structure","Market Structure"), ("liquidity","Liquidity"), ("fvg","FVG"), ("order_blocks","Order Blocks"), ("multi_timeframe","Multi-Timeframe"), ("setup_engine","Setup Engine"), ("confluence_engine","Confluence Engine"), ("decision_engine","Decision Engine"), ("risk_engine","Risk Engine"), ("multitf","Multi-TF"), ("grafica","Gráfica")]),
     ("Operar",       [("paper","Paper"), ("historial","Historial")]),
     ("Herramientas", [("chat","Chat"), ("alertas","Alertas"), ("backtest","Backtest")]),
 ]
@@ -2428,6 +2429,160 @@ if st.session_state.page == 'decision_engine':
         with st.expander("🔧 Configuración usada"):
             st.json(de_dec['config_used'])
         st.caption(de_dec['disclaimer'])
+
+# ── PÁGINA — 🛡️ Risk Engine (core/risk_engine.py) ─────────────────────
+# Sistema paralelo, solo EVALUADOR y CALCULADOR. NO ejecuta ni simula órdenes, NO se conecta a MT5/IBKR y NO cambia el
+# BUY/SELL/WAIT anterior, generar_senal, calcular_score, Telegram ni la gestión de riesgo existente.
+@st.cache_data(ttl=600, show_spinner=False)
+def _escenarios_riesgo_cached():
+    return escenarios_riesgo()
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _entradas_riesgo_cached(df_base, symbol, cfg_conf):
+    from core.multi_timeframe import _asegurar_datetimeindex, _resamplear_causal
+    base = _asegurar_datetimeindex(df_base)
+    frames = {"ltf": base, "mtf": _resamplear_causal(base, "1h", "15min"), "htf": _resamplear_causal(base, "4h", "15min")}
+    return construir_entradas_desde_pipeline(frames, symbol, cfg_conf)
+
+def _fmt_precio(v):
+    if v is None:
+        return "—"
+    t = f"{v:,.6f}".rstrip("0").rstrip(".")
+    return t
+
+if st.session_state.page == 'risk_engine':
+    st.markdown(f'<div style="font-family:Cinzel,serif;color:{T["primary"]};font-size:1.1em;letter-spacing:2px;margin-bottom:2px;">🛡️ Risk Engine</div>', unsafe_allow_html=True)
+    st.caption(f"Motor nuevo e independiente (`core/risk_engine.py`) · Evalúa si una operación propuesta por el Decision Engine es aceptable y calcula Stop Loss, Take Profit, "
+               "tamaño de posición, riesgo y R:R. **Es solo un evaluador/calculador: NO ejecuta ni simula órdenes, NO se conecta a MT5/IBKR y NO cambia la señal ni la gestión de riesgo anteriores.** "
+               "Las especificaciones de contrato de los escenarios simulados son EJEMPLOS, no las de tu broker.")
+
+    re_demo = st.checkbox("Usar escenarios simulados de prueba", value=True, key="re_demo")
+    with st.expander("⚙️ Parámetros de riesgo (valores sugeridos para pruebas, NO optimizados; con techos absolutos de seguridad)"):
+        r1, r2, r3, r4 = st.columns(4)
+        re_riesgo = r1.number_input("Riesgo por operación (%)", 0.05, 2.0, 0.5, 0.05, key="re_riesgo")
+        re_maximo = r2.number_input("Riesgo máximo por operación (%)", 0.05, 2.0, 1.0, 0.05, key="re_maximo")
+        re_diaria = r3.number_input("Pérdida diaria máxima (%)", 0.1, 5.0, 2.0, 0.1, key="re_diaria")
+        re_rr = r4.number_input("R:R mínimo", 1.0, 10.0, 2.0, 0.25, key="re_rr")
+        q1, q2, q3, q4 = st.columns(4)
+        re_trades = q1.number_input("Operaciones diarias máx.", 1, 10, 3, 1, key="re_trades")
+        re_simult = q2.number_input("Operaciones simultáneas máx.", 1, 5, 1, 1, key="re_simult")
+        re_buffer = q3.number_input("Margen del SL (% del precio)", 0.0, 1.0, 0.02, 0.01, key="re_buffer")
+        re_tpmode = q4.selectbox("Take Profit", ["rr", "liquidity_or_rr", "liquidity", "targets_or_rr", "targets"], key="re_tpmode",
+                                 help="rr: a la relación riesgo-beneficio objetivo · liquidity(_or_rr): en el nivel de liquidez más cercano que cumpla el R:R · "
+                                      "targets(_or_rr): liquidez O swings/objetivo del setup · sin _or_rr se rechaza si no hay objetivo válido")
+    re_cfg = dict(risk_per_trade_pct=float(min(re_riesgo, re_maximo)), max_risk_per_trade_pct=float(re_maximo), max_daily_loss_pct=float(re_diaria),
+                  min_risk_reward=float(re_rr), target_risk_reward=float(max(re_rr, 2.0)), max_daily_trades=int(re_trades),
+                  max_open_positions=int(re_simult), sl_buffer_pct=float(re_buffer), tp_mode=re_tpmode)
+    if re_riesgo > re_maximo:
+        st.warning("El riesgo por operación no puede superar el máximo: se usa el máximo.")
+
+    re_error, re_args, re_desc = None, None, ""
+    if re_demo:
+        try:
+            _esc = _escenarios_riesgo_cached()
+            re_nombre = st.selectbox("Escenario simulado", list(_esc.keys()), key="re_escenario")
+            import copy as _copy
+            re_args = _copy.deepcopy(_esc[re_nombre]["args"])
+            re_desc = _esc[re_nombre]["descripcion"]
+            st.caption(f"**Qué prueba este escenario:** {re_desc}  (los parámetros propios del escenario tienen prioridad sobre los de arriba)")
+            re_args["config"] = {**re_cfg, **(re_args.get("config") or {})}       # los parámetros propios del escenario tienen prioridad
+            ce_ = st.number_input("Capital (equity) de la cuenta", value=float(re_args["account_data"].get("equity") or 0.0), step=100.0,
+                                  key=f"re_equity_demo::{re_nombre}")
+            re_args["account_data"]["equity"] = ce_
+        except Exception as e:
+            re_error = f"{type(e).__name__}: {e}"
+    else:
+        st.markdown("**Datos reales + tus datos de cuenta y de contrato** (nada se supone: si falta algo, la operación se rechaza)")
+        a1, a2, a3, a4 = st.columns(4)
+        re_equity = a1.number_input("Capital (equity)", min_value=0.0, value=0.0, step=1000.0, key="re_equity")
+        re_pnl = a2.number_input("Resultado del día (P&L)", value=0.0, step=10.0, key="re_pnl")
+        re_ntr = a3.number_input("Operaciones hechas hoy", 0, 100, 0, 1, key="re_ntr")
+        re_cur = a4.text_input("Moneda de la cuenta", "USD", key="re_cur")
+        st.markdown("**Especificaciones del contrato de TU broker** (0 = sin informar)")
+        b1, b2, b3 = st.columns(3)
+        re_ts = b1.number_input("tick_size", 0.0, 1000.0, 0.0, format="%.6f", key="re_ts")
+        re_tv = b2.number_input("tick_value (en la moneda de la cuenta, por lote)", 0.0, 1e7, 0.0, format="%.6f", key="re_tv")
+        re_cs = b3.number_input("contract_size", 0.0, 1e9, 0.0, format="%.4f", key="re_cs")
+        c1, c2, c3, c4 = st.columns(4)
+        re_vmin = c1.number_input("volume_min", 0.0, 1e6, 0.0, format="%.4f", key="re_vmin")
+        re_vmax = c2.number_input("volume_max", 0.0, 1e7, 0.0, format="%.4f", key="re_vmax")
+        re_vst = c3.number_input("volume_step", 0.0, 1e6, 0.0, format="%.4f", key="re_vst")
+        re_quote = c4.text_input("Moneda de cotización", "USD", key="re_quote")
+        re_n = st.slider("Velas M15 a analizar", 200, 1500, 600, step=50, key="re_n")
+        re_now = st.checkbox("Verificar vigencia con la hora actual (as_of = ahora, UTC)", value=True, key="re_now")
+        _raw = get_data(PC['yf_symbol'], "15m", "30d")
+        simbolo_re = PC['td_symbol'].replace("/", "")
+        if _raw is None or len(_raw) == 0:
+            re_error = "No hay datos M15 disponibles para este par ahorita (¿mercado cerrado?)."
+        else:
+            _base = _raw.tail(re_n)
+            _paso = _base.index.to_series().diff().median()
+            if pd.notna(_paso) and abs(_paso - pd.Timedelta("15min")) > pd.Timedelta("1min"):
+                re_error = f"Los datos recibidos tienen resolución {_paso}, no 15min — el proveedor no entregó ese timeframe. Usa los escenarios simulados."
+            else:
+                try:
+                    _ent = _entradas_riesgo_cached(_base, simbolo_re, dict(swing_order=5, equal_tolerance_pct=0.05))
+                    _specs = {"symbol": simbolo_re, "tick_size": re_ts, "tick_value": re_tv, "contract_size": re_cs, "volume_min": re_vmin,
+                              "volume_max": re_vmax, "volume_step": re_vst, "quote_currency": re_quote, "volume_unit": "lots"}
+                    _specs = {k: v for k, v in _specs.items() if not (isinstance(v, (int, float)) and v == 0)}
+                    re_args = dict(decision_result=_ent["decision"], market_data=_ent["market_data"],
+                                   account_data={"equity": re_equity, "currency": re_cur, "daily_pnl": re_pnl, "trades_today": int(re_ntr), "open_positions": []},
+                                   instrument_specs=_specs, config=re_cfg,
+                                   as_of=(pd.Timestamp.now(tz="UTC") if re_now else None))
+                except Exception as e:
+                    re_error = f"{type(e).__name__}: {e}"
+
+    re_res = None
+    if re_error is None and re_args is not None:
+        try:
+            re_res = analyze_risk(**re_args)
+        except Exception as e:      # configuración inválida u otro error: se informa, nunca se aprueba
+            re_error = f"{type(e).__name__}: {e}"
+
+    if re_error:
+        st.error(f"⚠️ El Risk Engine no pudo correr — la app y la estrategia actual siguen funcionando normal. Detalle: {re_error}")
+    elif re_res is not None:
+        _ok = re_res['approved']
+        _col = "#4CAF82" if _ok else "#C0392B"
+        _titulo = "APPROVED" if _ok else ("NO TRADE" if str(re_res['reason']).startswith("NO TRADE") else "REJECTED")
+        st.markdown(f'<div class="card"><div class="card-title">RESULTADO (evaluación de riesgo — no es una orden)</div>'
+                    f'<span style="color:{_col};font-family:Cinzel,serif;font-size:2em;letter-spacing:4px;">{_titulo}</span>'
+                    f'<span style="margin-left:16px;opacity:.85;">{re_res["symbol"] or ""} {(re_res["side"] or "")}</span>'
+                    f'<br><span style="opacity:.85;">{re_res["reason"]}</span></div>', unsafe_allow_html=True)
+        if _ok:
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Riesgo monetario", f"{re_res['risk_amount']:,.2f}")
+            k2.metric("Riesgo (% del capital)", f"{re_res['risk_percentage']:.3f}%")
+            k3.metric("Tamaño de posición", f"{re_res['position_size']:g} {re_res['position_size_unit']}")
+            k4.metric("Relación riesgo-beneficio", f"{re_res['risk_reward_ratio']:.2f} : 1")
+            l1, l2, l3, l4 = st.columns(4)
+            l1.metric("Entrada", _fmt_precio(re_res['entry_price']))
+            l2.metric("Stop Loss", _fmt_precio(re_res['stop_loss']))
+            l3.metric("Take Profit", _fmt_precio(re_res['take_profit']))
+            l4.metric("Beneficio potencial", f"{re_res['reward_amount']:,.2f}")
+            st.caption(f"SL basado en: `{re_res['stop_loss_source']}` · TP basado en: `{re_res['take_profit_source']}` · Pérdida por lote en el SL: {re_res['loss_per_lot']:,.2f} · "
+                       f"Lote bruto antes de redondear (siempre hacia abajo): {re_res['raw_volume']:.5f} · Pérdida máxima permitida ahora: {re_res['maximum_allowed_loss']:,.2f}")
+        else:
+            st.markdown("**⛔ Motivos de rechazo**")
+            st.markdown("\n".join(f"- {m_}" for m_ in re_res['rejection_reasons']))
+            if re_res['missing_data']:
+                st.markdown("**❓ Datos faltantes o inválidos**")
+                st.markdown("\n".join(f"- `{m_}`" for m_ in re_res['missing_data']))
+            if re_res['maximum_allowed_loss'] is not None:
+                st.caption(f"Pérdida máxima permitida para una operación ahora: {re_res['maximum_allowed_loss']:,.2f}")
+            if re_res['calculation_for_reference']:
+                with st.expander("Cálculo parcial de referencia (la operación NO está aprobada: no usar como orden)"):
+                    st.json(re_res['calculation_for_reference'])
+        if re_res['warnings']:
+            st.markdown("**⚠️ Advertencias**")
+            st.markdown("\n".join(f"- {w_}" for w_ in re_res['warnings']))
+        with st.expander("🚦 Comprobaciones realizadas"):
+            if re_res['checks']:
+                st.dataframe(pd.DataFrame([{"comprobación": c_['id'], "cumple": "✅" if c_['passed'] else "⛔", "detalle": c_['detail']} for c_ in re_res['checks']]),
+                             use_container_width=True)
+        with st.expander("🔧 Configuración usada"):
+            st.json(re_res['config_used'])
+        st.caption("Evaluación informativa: no ejecuta, no simula ni envía órdenes. El tamaño usa las especificaciones que tú informas; el motor no supone las de ningún broker.")
 
 # ── TAB 3: MULTI-TF (confluencia genérica, independiente de la estrategia principal) ──
 if st.session_state.page == 'multitf':
