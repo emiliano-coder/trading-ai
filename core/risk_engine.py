@@ -55,8 +55,13 @@ FÓRMULAS
     riesgo_real         = volumen × pérdida_por_lote
     beneficio           = volumen × (|TP − entrada| / tick_size) × tick_value
     R:R                 = |TP − entrada| / |entrada − SL|
+  TP (tp_mode): 'rr' = a la relación riesgo-beneficio objetivo · 'liquidity' / 'liquidity_or_rr' = en el nivel de
+  liquidez (EQH/EQL) más cercano que cumpla el R:R mínimo · 'targets' / 'targets_or_rr' = igual, pero admitiendo también
+  OBJETIVOS ESTRUCTURALES (swings confirmados y el `target_reference` del setup). Las variantes sin "_or_rr" rechazan
+  si no hay ningún objetivo válido; nunca se inventa un nivel.
   SL: nivel de invalidación ∓ margen (sl_buffer_pct) redondeado AL TICK hacia fuera (más lejos de la
-  entrada). TP: redondeado al tick hacia la entrada (nunca sobreestima el beneficio).
+  entrada). TP propuesto o de liquidez: redondeado al tick hacia la entrada (no sobreestima el beneficio).
+  TP calculado por R:R objetivo: redondeado al tick hacia fuera para que el R:R real sea ≥ el objetivo.
 
 ─────────────────────────────────────────────────────────────────────
 SEGURIDAD
@@ -70,7 +75,8 @@ SEGURIDAD
   · LÍMITES ABSOLUTOS: ninguna configuración puede superarlos (ver LIMITES_ABSOLUTOS) ni desactivar un
     límite (None/0). Son un tope de seguridad de código, elegido de forma conservadora, no una
     recomendación; un valor mayor exige editar este archivo a propósito.
-  · Los valores por defecto de RiskConfig son los sugeridos para pruebas; NO están optimizados.
+  · Los valores por defecto de RiskConfig son los sugeridos para pruebas (riesgo 0.5%, máximo 1%, pérdida diaria 2%,
+    R:R 2:1, 3 operaciones/día, 1 simultánea); NO están optimizados.
 
 ─────────────────────────────────────────────────────────────────────
 LOOK-AHEAD
@@ -105,7 +111,7 @@ LIMITES_ABSOLUTOS = {
 }
 PISO_RIESGO_BENEFICIO = 1.0           # el R:R mínimo configurable no puede ser inferior a 1:1
 KINDS_STOP = ("setup", "order_block", "structure")
-TP_MODES = ("rr", "liquidity", "liquidity_or_rr")
+TP_MODES = ("rr", "liquidity", "liquidity_or_rr", "targets", "targets_or_rr")
 _ES = {"bullish": "alcista", "bearish": "bajista"}
 _DIR_DE = {"BUY": "bullish", "SELL": "bearish"}
 _ESPECS_REQUERIDAS = ("symbol", "tick_size", "tick_value", "contract_size", "volume_min", "volume_max", "volume_step")
@@ -127,8 +133,9 @@ class RiskConfig:
     max_stop_distance_pct: float = 2.5       # distancia máxima del SL (% del precio de entrada)
     sl_buffer_pct: float = 0.02              # margen del SL más allá del nivel de invalidación (% del precio)
     sl_source_priority: Tuple[str, ...] = ("setup", "order_block", "structure")
-    tp_mode: str = "rr"                      # 'rr' | 'liquidity' | 'liquidity_or_rr'
-    max_open_positions: int = 2              # operaciones simultáneas
+    tp_mode: str = "rr"                      # 'rr' | 'liquidity' | 'liquidity_or_rr' | 'targets' | 'targets_or_rr'
+                                             # (targets = liquidez Y objetivos estructurales: swings, target_reference del setup)
+    max_open_positions: int = 1              # operaciones simultáneas permitidas (con 1, una posición abierta ya bloquea otra)
     max_total_risk_pct: float = 3.0          # exposición: riesgo abierto + nuevo (% del equity)
     max_notional_leverage: Optional[float] = None   # None = no se aplica; si se define, nocional/equity ≤ valor
     allow_min_lot_above_target: bool = False  # True: permite el lote mínimo si su riesgo ≤ max_risk_per_trade_pct
@@ -209,8 +216,8 @@ def _d(x: Any) -> Decimal:
     return Decimal(str(x))
 
 
-def _al_tick(precio: float, tick: float, modo: str) -> float:
-    n = _d(precio) / _d(tick)
+def _al_tick(precio: Any, tick: float, modo: str) -> float:
+    n = (precio if isinstance(precio, Decimal) else _d(precio)) / _d(tick)
     n = n.to_integral_value(rounding=ROUND_FLOOR if modo == "floor" else ROUND_CEILING)
     return float(n * _d(tick))
 
@@ -484,7 +491,7 @@ def _evaluar(decision_result, market_data, account_data, specs, cfg: RiskConfig,
     ctx["risk_reward_ratio"] = float(round(rr, 8))
     if not st.check("risk_reward", rr >= _d(cfg.min_risk_reward) - Decimal("1e-12"),
                     f"relación riesgo-beneficio {float(rr):.4f} {'≥' if rr >= _d(cfg.min_risk_reward) else '<'} mínima {cfg.min_risk_reward:g}"):
-        raise _Rechazo(f"relación riesgo-beneficio insuficiente: {float(rr):.2f} < mínima {cfg.min_risk_reward:g}")
+        raise _Rechazo(f"relación riesgo-beneficio insuficiente: {float(rr):.4f} < mínima {cfg.min_risk_reward:g}")
 
     # ── 7) tamaño de posición (con las especificaciones reales) ──
     perdida_lote = dist / _d(tick) * _d(tick_val)
@@ -617,6 +624,8 @@ def _calcular_sl(market_data, niveles, entrada, decision, direccion, cfg, tick, 
             if problema:
                 notas.append(problema)
                 continue
+            for nota in notas:      # transparencia: se avisa de los niveles de mayor prioridad que se descartaron y por qué
+                st.warnings.append(f"nivel descartado → {nota}")
             st.check("stop_loss", True, f"Stop Loss {sl:g} desde {kind} '{n['source_id']}' (nivel {nivel:g}, margen {cfg.sl_buffer_pct:g}%)")
             return sl, f"{kind}:{n['source_id']}"
     for nota in notas:
@@ -632,7 +641,8 @@ def _calcular_tp(market_data, niveles, entrada, sl, decision, cfg, tick, st, rec
     compra = decision == "BUY"
     e, s = _d(entrada), _d(sl)
     dist = abs(e - s)
-    redondeo = "floor" if compra else "ceil"          # hacia la entrada: nunca sobreestima el beneficio
+    redondeo = "floor" if compra else "ceil"          # hacia la entrada: nunca sobreestima el beneficio de un nivel externo
+    etiqueta = {"liquidity": "liquidez", "structure": "estructura"}
 
     def lado_ok(tp):
         return tp > entrada if compra else tp < entrada
@@ -649,32 +659,42 @@ def _calcular_tp(market_data, niveles, entrada, sl, decision, cfg, tick, st, rec
         st.check("take_profit", True, f"Take Profit propuesto {tp:g}")
         return tp, "propuesto"
 
-    liq = sorted((n for n in niveles if n["role"] == "target" and n["kind"] == "liquidity"), key=lambda n: (abs(n["price"] - entrada), n["source_id"]))
+    usa_estructura = cfg.tp_mode in ("targets", "targets_or_rr")
+    usa_externos = cfg.tp_mode != "rr"
+    exige = cfg.tp_mode in ("liquidity", "targets")
+    tipos = ("liquidity", "structure") if usa_estructura else ("liquidity",)
+    nombre_obj = "objetivo (liquidez/estructura)" if usa_estructura else "objetivo de liquidez"
+    externos = sorted((n for n in niveles if n["role"] == "target" and n["kind"] in tipos), key=lambda n: (abs(n["price"] - entrada), n["source_id"]))
     validos, descartados = [], []
-    for n in liq:
+    for n in externos:
         if not lado_ok(n["price"]):
-            descartados.append(f"liquidez {n['source_id']} ({n['price']:g}) del lado incorrecto de la entrada")
+            descartados.append(f"{etiqueta[n['kind']]} {n['source_id']} ({n['price']:g}) del lado incorrecto de la entrada")
             continue
         validos.append(n)
-    if cfg.tp_mode in ("liquidity", "liquidity_or_rr"):
+    if usa_externos:
         for n in validos:
             tp = _al_tick(n["price"], tick, redondeo)
             rr = abs(_d(tp) - e) / dist
             if rr >= _d(cfg.min_risk_reward):
-                st.check("take_profit", True, f"Take Profit {tp:g} en liquidez '{n['source_id']}' (R:R {float(rr):.2f})")
-                return tp, f"liquidity:{n['source_id']}"
-            descartados.append(f"liquidez {n['source_id']} ({n['price']:g}) da R:R {float(rr):.2f} < mínimo {cfg.min_risk_reward:g}")
+                for d_ in descartados:
+                    st.warnings.append(f"objetivo descartado → {d_}")
+                st.check("take_profit", True, f"Take Profit {tp:g} en {etiqueta[n['kind']]} '{n['source_id']}' (R:R {float(rr):.2f})")
+                return tp, f"{n['kind']}:{n['source_id']}"
+            descartados.append(f"{etiqueta[n['kind']]} {n['source_id']} ({n['price']:g}) da R:R {float(rr):.2f} < mínimo {cfg.min_risk_reward:g}")
         for d_ in descartados:
             st.warnings.append(d_)
-        if cfg.tp_mode == "liquidity":
-            rechazar("take_profit", "no hay un objetivo de liquidez válido con R:R suficiente (modo 'liquidity'). No se inventan niveles. "
-                     + ("; ".join(descartados) if descartados else "No hay niveles de liquidez disponibles."))
-        st.warnings.append("no hay objetivo de liquidez válido: se usa el Take Profit por relación riesgo-beneficio")
+        if exige:
+            rechazar("take_profit", f"no hay un {nombre_obj} válido con R:R suficiente (modo '{cfg.tp_mode}'). No se inventan niveles. "
+                     + ("; ".join(descartados) if descartados else "No hay niveles disponibles."))
+        st.warnings.append(f"no hay {nombre_obj} válido: se usa el Take Profit por relación riesgo-beneficio")
+    # TP calculado por el motor a partir del R:R objetivo: se redondea al tick que GARANTIZA R:R >= objetivo (hacia fuera),
+    # porque con el redondeo hacia la entrada un precio de entrada fuera de la rejilla de ticks dejaba el R:R en 1.9999…
+    # (incumpliendo el propio mínimo). El beneficio se calcula luego con este TP real, así que no se sobreestima.
     bruto = e + (1 if compra else -1) * _d(cfg.target_risk_reward) * dist
-    tp = _al_tick(float(bruto), tick, redondeo)
+    tp = _al_tick(bruto, tick, "ceil" if compra else "floor")
     for n in validos:
         if (n["price"] < tp) if compra else (n["price"] > tp):
-            st.warnings.append(f"hay liquidez en {n['price']:g} ({n['source_id']}) antes del Take Profit {tp:g}: el precio podría reaccionar allí")
+            st.warnings.append(f"hay {etiqueta[n['kind']]} en {n['price']:g} ({n['source_id']}) antes del Take Profit {tp:g}: el precio podría reaccionar allí")
             break
     st.check("take_profit", True, f"Take Profit {tp:g} por R:R objetivo {cfg.target_risk_reward:g}")
     return tp, f"rr:{cfg.target_risk_reward:g}"
@@ -763,18 +783,23 @@ def construir_entradas_desde_pipeline(frames: dict, symbol: str, conf_config: An
     niveles: List[dict] = []
     ms_df, _ = analyze_market_structure(dfl, swing_order=orden, break_using="close")
     for pos in np.flatnonzero(ms_df["swing_low"].to_numpy(dtype=bool)):
-        if pos + orden <= t:
-            niveles.append({"kind": "structure", "role": "stop", "direction": "bullish", "price": float(lo[pos]),
-                            "available_at": pd.Timestamp(ltf.avail[pos + orden]), "source_id": f"swing_low:{int(pos)}"})
+        if pos + orden <= t:      # un swing solo existe `swing_order` velas después de formarse
+            sid, disp = f"swing_low:{int(pos)}", pd.Timestamp(ltf.avail[pos + orden])
+            niveles.append({"kind": "structure", "role": "stop", "direction": "bullish", "price": float(lo[pos]), "available_at": disp, "source_id": sid})
+            niveles.append({"kind": "structure", "role": "target", "direction": "bearish", "price": float(lo[pos]), "available_at": disp, "source_id": sid})
     for pos in np.flatnonzero(ms_df["swing_high"].to_numpy(dtype=bool)):
         if pos + orden <= t:
-            niveles.append({"kind": "structure", "role": "stop", "direction": "bearish", "price": float(hi[pos]),
-                            "available_at": pd.Timestamp(ltf.avail[pos + orden]), "source_id": f"swing_high:{int(pos)}"})
+            sid, disp = f"swing_high:{int(pos)}", pd.Timestamp(ltf.avail[pos + orden])
+            niveles.append({"kind": "structure", "role": "stop", "direction": "bearish", "price": float(hi[pos]), "available_at": disp, "source_id": sid})
+            niveles.append({"kind": "structure", "role": "target", "direction": "bullish", "price": float(hi[pos]), "available_at": disp, "source_id": sid})
     for s_ in prep.setups:
         snap = state_as_of(s_, ts)
         if snap is not None and snap["status"] in ACTIVOS and s_.get("invalidation_price") is not None:
             niveles.append({"kind": "setup", "role": "stop", "direction": s_["direction"], "price": float(s_["invalidation_price"]),
                             "available_at": pd.Timestamp(s_["created_at"]), "source_id": s_["setup_id"]})
+            if snap.get("target_reference") is not None:      # objetivo estructural del propio setup, tal como estaba en `ts`
+                niveles.append({"kind": "structure", "role": "target", "direction": s_["direction"], "price": float(snap["target_reference"]),
+                                "available_at": pd.Timestamp(snap["timestamp"]), "source_id": f"{s_['setup_id']}:target"})
     for p_ in ltf.eq_pools:
         if p_["formed"] <= t and (p_["taken"] is None or p_["taken"] > t):
             niveles.append({"kind": "liquidity", "role": "target", "direction": "bullish" if p_["kind"] == "EQH" else "bearish",
@@ -783,6 +808,20 @@ def construir_entradas_desde_pipeline(frames: dict, symbol: str, conf_config: An
     niveles.sort(key=lambda n: (n["kind"], n["role"], n["direction"], n["source_id"]))
     market_data = {"symbol": symbol, "entry_price": float(ltf.c[t]), "timestamp": ts, "levels": niveles, "confluence": conf}
     return {"decision": decision, "market_data": market_data, "confluence": conf}
+
+
+def prefijo_maximos_iguales() -> list:
+    """23 velas previas que dejan DOS máximos casi iguales (113.00 y 112.98 → un EQH ≈ 112.99) por encima del precio de un
+    setup alcista: sirven para que existan objetivos de liquidez y estructurales a una distancia que da R:R ≥ 2."""
+    f = []
+    b = lambda o, h, l, c: f.append((o, h, l, c))
+    b(109.0, 109.6, 108.9, 109.5); b(109.5, 110.4, 109.4, 110.3); b(110.3, 111.2, 110.2, 111.1); b(111.1, 112.0, 111.0, 111.9)
+    b(111.9, 112.6, 111.8, 112.5); b(112.5, 112.9, 112.4, 112.8); b(112.8, 113.00, 112.6, 112.7)
+    b(112.7, 112.7, 112.1, 112.2); b(112.2, 112.3, 111.6, 111.7); b(111.7, 111.8, 111.2, 111.3); b(111.3, 111.9, 111.2, 111.8)
+    b(111.8, 112.4, 111.7, 112.3); b(112.3, 112.8, 112.2, 112.7); b(112.7, 112.97, 112.6, 112.9); b(112.9, 112.98, 112.5, 112.6)
+    b(112.6, 112.6, 112.0, 112.1); b(112.1, 112.1, 111.4, 111.5); b(111.5, 111.5, 110.8, 110.9); b(110.9, 110.9, 110.2, 110.3)
+    b(110.3, 110.3, 109.8, 109.9); b(109.9, 109.9, 109.5, 109.6); b(109.6, 109.7, 109.3, 109.5); b(109.5, 109.7, 109.3, 109.4)
+    return f
 
 
 def escenarios_riesgo() -> Dict[str, dict]:
@@ -837,8 +876,19 @@ def escenarios_riesgo() -> Dict[str, dict]:
     add("13 · Pérdida diaria máxima alcanzada", con(buy, spA, acc={"daily_pnl": -420.0}), "REJECTED", "Pérdida de 420 ≥ 2% de 20 000.")
     add("14 · Límite de operaciones diarias alcanzado", con(buy, spA, acc={"trades_today": 3}), "REJECTED", "3 de 3 operaciones del día.")
     add("15 · Ya hay una posición BUY perdedora (no se promedia)", con(buy, spA, acc={"open_positions": [
-        {"symbol": "XAUUSD", "direction": "BUY", "risk_amount": 100.0, "floating_pnl": -50.0}]}), "REJECTED", "No se aumentan posiciones perdedoras.")
+        {"symbol": "XAUUSD", "direction": "BUY", "risk_amount": 100.0, "floating_pnl": -50.0}]}, config={"max_open_positions": 2}), "REJECTED",
+        "No se aumentan posiciones perdedoras (se permiten 2 simultáneas para que sea esta regla la que decida, no el límite por defecto de 1).")
     add("16 · Decisión vencida (45 min después)", args(buy, spA, as_of=ts_dec + pd.Timedelta(minutes=45)), "REJECTED", "La decisión solo es vigente 30 min.")
     add("17 · Información futura (as_of anterior a la decisión)", args(buy, spA, as_of=ts_dec - pd.Timedelta(minutes=15)), "REJECTED", "La decisión es posterior al momento evaluado.")
     add("18 · Aprobada con riesgo REDUCIDO por la pérdida diaria restante", con(buy, spA, acc={"daily_pnl": -350.0}), "APPROVED", "Quedan $50 de pérdida diaria: el riesgo baja del objetivo de $100.")
+    add("19 · Límite de operaciones simultáneas alcanzado (máx. 1)", con(buy, spA, acc={"open_positions": [
+        {"symbol": "EURUSD", "direction": "SELL", "risk_amount": 50.0}]}), "REJECTED", "Con el valor por defecto de 1, una posición abierta ya impide abrir otra.")
+    from core.setup_engine import _a_df, _filas_alcista
+    from core.confluence_engine import _marcos_sinteticos
+    df_p = _a_df(prefijo_maximos_iguales() + _filas_alcista())
+    ent_p = construir_entradas_desde_pipeline(escalar_frames(_marcos_sinteticos("bullish", "bullish", df_p, 96.0), 22.0), "XAUUSD", kb["config"])
+    add("20 · BUY aprobado con el TP en un OBJETIVO (liquidez o estructura)", args(ent_p, spA, config={"tp_mode": "targets_or_rr"}), "APPROVED",
+        "Hay dos máximos casi iguales por encima del precio: el TP se coloca en el objetivo más cercano que cumpla el R:R mínimo.")
+    add("21 · Modo 'targets': ningún objetivo estructural alcanza el R:R mínimo", args(buy, spA, config={"tp_mode": "targets"}), "REJECTED",
+        "Los swings por encima del precio están demasiado cerca: no se inventa un objetivo; en 'targets_or_rr' caería al R:R.")
     return S
